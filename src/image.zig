@@ -18,6 +18,7 @@ const ifd_mod = @import("ifd.zig");
 const Ifd = ifd_mod.Ifd;
 const Value = ifd_mod.Value;
 const compression = @import("compression.zig");
+const jpeg = @import("jpeg.zig");
 const predictor = @import("predictor.zig");
 const ta = @import("typedarray.zig");
 const TypedArray = ta.TypedArray;
@@ -42,6 +43,7 @@ const T = struct {
     const TileByteCounts = 325;
     const ExtraSamples = 338;
     const SampleFormat = 339;
+    const JpegTables = 347;
     const GdalNoData = 42113;
 };
 
@@ -234,7 +236,19 @@ pub const Image = struct {
         // the streaming window (avoids a per-strip window allocation).
         const bpp_dec = if (planar == 2) self.sampleByteSize(sample) else self.bytesPerPixel();
         const expected = self.blockHeight(y) * self.tileWidth() * bpp_dec;
-        var data = try compression.decode(alloc, self.compressionId(), slice, scratch, expected);
+        var data = if (self.compressionId() == 7) blk: {
+            // JPEG (7): the shared tables live in the JPEGTables tag; the block
+            // is a second abbreviated stream that references them. Emitted
+            // samples are interleaved with no colour transform (matches
+            // geotiff.js `readRasters`).
+            const tables: ?[]const u8 = if (self.ifd.get(T.JpegTables)) |v| switch (v) {
+                .u8s => |b| b,
+                .ascii => |b| b,
+                else => null,
+            } else null;
+            const dec = try jpeg.decode(alloc, tables, slice);
+            break :blk dec.data;
+        } else try compression.decode(alloc, self.compressionId(), slice, scratch, expected);
 
         // reverse predictor
         const pred = self.predictorId();

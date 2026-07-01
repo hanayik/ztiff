@@ -30,8 +30,10 @@ decoder) targeting native macOS ARM and WebAssembly.
   PackBits, Deflate via `std.compress.flate`, Zstd via `std.compress.zstd`),
   predictors, normalization and RGB all live in Zig so one source compiles
   natively and to `wasm32-freestanding`. Do **not** add C deps. JPEG, LERC and
-  WebP are important features we need to support (geotiff.js supports them);
-  implement them in pure Zig too.
+  WebP. JPEG (baseline DCT) **is** supported: a faithful byte-exact port of
+  geotiff.js's `jpeg.js` lives in `src/jpeg.zig`. LERC and WebP are still
+  important features we need to support (geotiff.js supports them); implement
+  them in pure Zig too.
 - **Functional style.** Decoders are pure `bytes -> owned bytes` functions.
   Geo/RGB helpers are pure. The mutable surface is confined to the FFI shells
   (`wasm.zig` session/handle state) and in-place predictor reversal.
@@ -57,7 +59,12 @@ decoder) targeting native macOS ARM and WebAssembly.
 - `src/compression.zig` — codecs. `decode(alloc, compression, input, scratch,
   expected)`: `scratch` is a reusable window (sized by `scratchSize`, allocated
   once per read), `expected` preallocates the output. LZW is a faithful port of
-  `lzw.js` (MSB-first, early code-width change).
+  `lzw.js` (MSB-first, early code-width change). Deflate delegates to
+  `src/inflate.zig`.
+- `src/inflate.zig` — our own DEFLATE/zlib inflate (zlib `inftrees`/`inffast`
+  port) specialized for whole-block-in-memory + known output size; faster than
+  pako. `src/jpeg.zig` — baseline JPEG decoder, a byte-exact port of
+  geotiff.js's `jpeg.js` (no colour transform; used from `image.zig`).
 - `src/predictor.zig` — predictor 2 (8/16/32-bit) and 3 (float), in place.
 - `src/typedarray.zig` — `TypedArray` union + `alloc`/`set`/`get`/`bytes`.
 - `src/reader.zig` — endian-aware reads over the buffer.
@@ -130,5 +137,8 @@ cd ts && bun test ./tests   # differential vs npm geotiff + worker smoke test
   treats a trailing sample axis as pages. Prefer the GDAL `setup_data.sh` data;
   it is what geotiff.js itself tests against.
 - **Performance:** decode is allocation-light (one reusable window per read).
-  Deflate is CPU-bound in `std.compress.flate` (~0.8× of pako); most other paths
-  are ~2–3× faster than geotiff.js. Don't reintroduce per-strip window allocs.
+  Deflate uses our own in-memory inflate (`src/inflate.zig`, a zlib
+  `inftrees`/`inffast` port specialized for whole-block-in-memory + known
+  output size); it is ~1.5× faster than pako on small strips and ~1.1× on large
+  ones (std `compress.flate` was ~1.5× *slower* than pako). Zstd stays on std.
+  Don't reintroduce per-strip window allocs.

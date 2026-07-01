@@ -276,3 +276,25 @@ export fn gt_result_ptr(i: i32) ?[*]u8 {
     if (i < 0 or i >= r.raster.data.len) return null;
     return r.raster.data[@intCast(i)].bytes().ptr;
 }
+
+// --- Benchmark helpers (raw zlib inflate) -----------------------------------
+
+var bench_out: ?[]u8 = null;
+
+/// Inflate a zlib stream `[ptr, ptr+len)`, preallocating `expected` bytes.
+/// Returns the decoded length, or -1 on error. The result buffer is retained
+/// until the next call; query its address with `gt_bench_ptr`.
+export fn gt_bench_inflate(ptr: [*]u8, len: usize, expected: usize) i32 {
+    if (bench_out) |o| {
+        allocator.free(o);
+        bench_out = null;
+    }
+    const out = geotiff.compression.inflateZlib(allocator, ptr[0..len], &.{}, expected) catch return -1;
+    bench_out = out;
+    return @intCast(out.len);
+}
+
+export fn gt_bench_ptr() ?[*]u8 {
+    const o = bench_out orelse return null;
+    return o.ptr;
+}

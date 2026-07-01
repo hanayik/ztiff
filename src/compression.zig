@@ -3,12 +3,16 @@
 //! and Zstandard (50000). Each decoder is a pure `bytes in -> owned bytes out`
 //! function.
 //!
-//! JPEG (7), LERC (34887) and WebP (50001) are intentionally out of scope for
-//! the pure-Zig core (they require large external codecs); `decode` returns
-//! `error.UnsupportedCompression` for them.
+//! Deflate uses our own in-memory inflate (`inflate.zig`), which is faster than
+//! both `std.compress.flate` and pako/zlib for this workload (whole block in
+//! memory, known output size). JPEG (7) is handled directly in `image.zig`
+//! (it needs the JPEGTables tag), see `jpeg.zig`. LERC (34887) and WebP (50001)
+//! are still out of scope here; `decode` returns `error.UnsupportedCompression`
+//! for them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const inflate = @import("inflate.zig");
 
 pub const Compression = enum(u32) {
     none = 1,
@@ -66,6 +70,15 @@ fn drain(alloc: Allocator, reader: *std.Io.Reader, expected: usize) ![]u8 {
 // --- Deflate (zlib-wrapped) --------------------------------------------------
 
 pub fn inflateZlib(alloc: Allocator, input: []const u8, scratch: []u8, expected: usize) ![]u8 {
+    // When the decompressed size is known (the common TIFF strip/tile case),
+    // use our specialized in-memory inflate (faster than the streaming std
+    // decoder). Fall back to std for the unknown-size path.
+    if (expected != 0) {
+        return inflate.inflateZlibKnown(alloc, input, expected) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidDeflateStream,
+        };
+    }
     const flate = std.compress.flate;
     var reader = std.Io.Reader.fixed(input);
     var owned: ?[]u8 = null;

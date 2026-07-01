@@ -16,6 +16,8 @@ pub const globals = @import("globals.zig");
 pub const reader = @import("reader.zig");
 pub const ifd = @import("ifd.zig");
 pub const compression = @import("compression.zig");
+pub const inflate = @import("inflate.zig");
+pub const jpeg = @import("jpeg.zig");
 pub const predictor = @import("predictor.zig");
 pub const typedarray = @import("typedarray.zig");
 pub const image = @import("image.zig");
@@ -41,6 +43,8 @@ test {
     _ = reader;
     _ = ifd;
     _ = compression;
+    _ = inflate;
+    _ = jpeg;
     _ = predictor;
     _ = typedarray;
     _ = image;

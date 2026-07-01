@@ -31,7 +31,7 @@ const WASM = join(HERE, "..", "src", "geotiff.wasm");
 const runner: WasmRunner = WasmRunner.initSync(readFileSync(WASM));
 
 // Compression ids outside the pure-Zig core (need large external codecs).
-const OUR_UNSUPPORTED = new Set([6, 7, 34887, 50001]); // old-JPEG, JPEG, LERC, WebP
+const OUR_UNSUPPORTED = new Set([6, 34887, 50001]); // old-JPEG, LERC, WebP
 // Supported by us, but not registered in the reference npm build.
 const REF_UNSUPPORTED = new Set([50000]); // Zstandard
 // Uncompressed GDAL twin (identical source pixels) for ref-unsupported codecs.
