@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createEngines, type Engine, type EngineMode, type LevelInfo } from "./engines";
+import { createEngines, type Engine, type EngineMode, type LevelInfo, type OpenSource } from "./engines";
 import { runBenchmark, type BenchResult } from "./bench";
 
 const TIF_URL = "/pyramid.tif";
@@ -27,8 +27,10 @@ export function App() {
   const jsCanvas = useRef<HTMLCanvasElement>(null);
   const zigCanvas = useRef<HTMLCanvasElement>(null);
 
-  // Concurrency: pool size in worker mode, 1 on the main thread.
-  const concurrency = mode === "pool" ? poolSize : 1;
+  // Concurrency: pool size in worker-pool modes, 1 on the main thread / single-
+  // runner streaming.
+  const usesPool = mode === "pool" || mode === "stream-pool";
+  const concurrency = usesPool ? poolSize : 1;
 
   const closeEngines = useCallback(() => {
     gtjs?.engine.close();
@@ -42,18 +44,38 @@ export function App() {
     gtjs?.engine.close();
     zig?.engine.close();
 
-    let buf = bytes;
-    if (!buf) {
-      setStatus("Fetching pyramid.tif …");
-      const resp = await fetch(TIF_URL);
-      buf = await resp.arrayBuffer();
-      setBytes(buf);
-      setFileSize(buf.byteLength);
+    let src: OpenSource;
+    if (mode === "stream" || mode === "stream-pool") {
+      // Streaming: don't download the whole file — just learn its size, then
+      // fetch tiles on demand via HTTP Range requests.
+      setStatus("Streaming: reading header (HTTP Range) …");
+      const head = await fetch(TIF_URL, { method: "HEAD" });
+      const size = Number(head.headers.get("content-length")) || 0;
+      setFileSize(size);
+      src = { kind: "url", url: TIF_URL, fileSize: size };
+    } else {
+      let buf = bytes;
+      if (!buf) {
+        setStatus("Fetching pyramid.tif …");
+        const resp = await fetch(TIF_URL);
+        buf = await resp.arrayBuffer();
+        setBytes(buf);
+        setFileSize(buf.byteLength);
+      }
+      src = { kind: "bytes", bytes: buf };
     }
 
-    setStatus(`Parsing headers (${mode === "pool" ? `worker pool ×${poolSize}` : "main thread"}) …`);
+    const modeLabel =
+      mode === "pool"
+        ? `worker pool ×${poolSize}`
+        : mode === "stream"
+          ? "streaming HTTP Range"
+          : mode === "stream-pool"
+            ? `streaming + pool ×${poolSize}`
+            : "main thread";
+    setStatus(`Parsing headers (${modeLabel}) …`);
     const [g, z] = createEngines(mode, poolSize);
-    const [gl, zl] = await Promise.all([g.open(buf), z.open(buf)]);
+    const [gl, zl] = await Promise.all([g.open(src), z.open(src)]);
     setGtjs({ engine: g, levels: gl });
     setZig({ engine: z, levels: zl });
     setResults([]);
@@ -66,7 +88,11 @@ export function App() {
     setResults([]);
     setProgress({ js: "", zig: "" });
 
-    const modeLabel = mode === "pool" ? `pool ×${poolSize}` : "main thread";
+    const modeLabel =
+      mode === "pool" ? `pool ×${poolSize}`
+      : mode === "stream" ? "streaming"
+      : mode === "stream-pool" ? `streaming + pool ×${poolSize}`
+      : "main thread";
 
     // geotiff.js first, then zig-geotiff — never overlapping, for a fair
     // wall-clock comparison of each engine's throughput.
@@ -133,10 +159,12 @@ export function App() {
           >
             <option value="main">Main thread</option>
             <option value="pool">Worker pool</option>
+            <option value="stream">Streaming (HTTP Range)</option>
+            <option value="stream-pool">Streaming + Worker pool</option>
           </select>
         </label>
 
-        {mode === "pool" && (
+        {(mode === "pool" || mode === "stream-pool") && (
           <label>
             Pool size
             <select
@@ -199,7 +227,7 @@ export function App() {
       <p className="status">
         {status}
         {fileSize > 0 && ` · file ${(fileSize / 1e6).toFixed(1)} MB`}
-        {mode === "pool" && ` · concurrency ${concurrency}`}
+        {usesPool && ` · concurrency ${concurrency}`}
       </p>
 
       {results.length === 2 && (

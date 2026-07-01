@@ -7,11 +7,14 @@
  */
 
 export { WasmRunner } from "./runner";
-export type { RasterResult, TypedArray, DType } from "./runner";
+export type { RasterResult, TypedArray, DType, RangeFetcher } from "./runner";
 export {
   ZigGeoTIFF,
   ZigGeoTIFFImage,
   fromArrayBuffer,
+  fromSource,
+  fromUrl,
+  fromBlob,
 } from "./core";
 export type {
   ReadRastersOptions,

@@ -11,7 +11,7 @@
  * module via `import.meta.url`.
  */
 
-import type { TypedArray, DType } from "./runner";
+import type { TypedArray, DType, RangeFetcher } from "./runner";
 
 const CTORS: Record<string, new (buf: ArrayBuffer) => TypedArray> = {
   Uint8Array,
@@ -48,6 +48,115 @@ export interface ReadRastersResult {
   data: TypedArray[];
 }
 
+/**
+ * A shared, main-thread block cache over a `RangeFetcher` (mirrors geotiff.js's
+ * BlockedSource). Reads are served from fixed-size blocks; missing contiguous
+ * blocks are coalesced into one fetch, concurrent requests for the same block
+ * are deduplicated, and least-recently-used blocks are evicted past `maxBytes`.
+ * One instance is shared by all pool workers, so a byte range fetched for one
+ * worker is reused by every other worker.
+ */
+export class BlockCache {
+  private readonly blocks = new Map<number, Uint8Array>();
+  private readonly lru: number[] = []; // block ids, most-recently-used last
+  private readonly inflight = new Map<number, Promise<void>>();
+  private bytes = 0;
+
+  constructor(
+    private readonly fetcher: RangeFetcher,
+    private readonly fileSize: number,
+    private readonly blockSize = 512 * 1024,
+    private readonly maxBytes = 256 * 1024 * 1024,
+  ) {}
+
+  async read(offset: number, length: number): Promise<Uint8Array> {
+    const end = Math.min(offset + length, this.fileSize);
+    const b0 = Math.floor(offset / this.blockSize);
+    const b1 = Math.floor((end - 1) / this.blockSize);
+    await this.ensure(b0, b1);
+    const out = new Uint8Array(length);
+    for (let b = b0; b <= b1; b++) {
+      const blk = this.blocks.get(b);
+      if (!blk) continue;
+      this.touch(b);
+      const blkStart = b * this.blockSize;
+      const s = Math.max(offset, blkStart);
+      const e = Math.min(end, blkStart + blk.length);
+      if (e > s) out.set(blk.subarray(s - blkStart, e - blkStart), s - offset);
+    }
+    return out;
+  }
+
+  /** Ensure blocks [b0, b1] are resident, coalescing contiguous misses. */
+  private async ensure(b0: number, b1: number): Promise<void> {
+    const jobs: Promise<void>[] = [];
+    let run: number[] = [];
+    const flush = () => {
+      if (run.length) {
+        jobs.push(this.fetchRun(run[0], run[run.length - 1]));
+        run = [];
+      }
+    };
+    for (let b = b0; b <= b1; b++) {
+      if (this.blocks.has(b)) {
+        flush();
+        continue;
+      }
+      const pend = this.inflight.get(b);
+      if (pend) {
+        flush();
+        jobs.push(pend);
+        continue;
+      }
+      run.push(b);
+    }
+    flush();
+    await Promise.all(jobs);
+  }
+
+  private fetchRun(bStart: number, bEnd: number): Promise<void> {
+    const offset = bStart * this.blockSize;
+    const end = Math.min((bEnd + 1) * this.blockSize, this.fileSize);
+    const p = (async () => {
+      const data = await this.fetcher(offset, end - offset);
+      for (let b = bStart; b <= bEnd; b++) {
+        const s = (b - bStart) * this.blockSize;
+        if (s >= data.length) break;
+        const e = Math.min(s + this.blockSize, data.length);
+        if (!this.blocks.has(b)) {
+          const blk = data.subarray(s, e);
+          this.blocks.set(b, blk);
+          this.bytes += blk.length;
+          this.touch(b);
+        }
+      }
+      this.evict();
+    })();
+    for (let b = bStart; b <= bEnd; b++) this.inflight.set(b, p);
+    void p.finally(() => {
+      for (let b = bStart; b <= bEnd; b++) if (this.inflight.get(b) === p) this.inflight.delete(b);
+    });
+    return p;
+  }
+
+  private touch(b: number): void {
+    const i = this.lru.indexOf(b);
+    if (i >= 0) this.lru.splice(i, 1);
+    this.lru.push(b);
+  }
+
+  private evict(): void {
+    while (this.bytes > this.maxBytes && this.lru.length > 1) {
+      const b = this.lru.shift()!;
+      const blk = this.blocks.get(b);
+      if (blk) {
+        this.bytes -= blk.length;
+        this.blocks.delete(b);
+      }
+    }
+  }
+}
+
 interface Pending {
   resolve: (value: any) => void;
   reject: (err: Error) => void;
@@ -58,10 +167,17 @@ class WorkerConnection {
   private nextId = 1;
   private pending = new Map<number, Pending>();
   inflight = 0;
+  /** Byte-range sources for streaming handles, keyed by streamId (pool mode). */
+  private readonly fetchSources = new Map<number, (offset: number, length: number) => Promise<Uint8Array>>();
 
   constructor(private readonly worker: Worker) {
     this.worker.onmessage = (ev: MessageEvent) => {
-      const { id, ok, error, ...rest } = ev.data;
+      const data = ev.data;
+      if (data && data.type === "fetch") {
+        this.handleFetch(data.streamId, data.reqId, data.offset, data.length);
+        return;
+      }
+      const { id, ok, error, ...rest } = data;
       const p = this.pending.get(id);
       if (!p) return;
       this.pending.delete(id);
@@ -72,6 +188,35 @@ class WorkerConnection {
       for (const p of this.pending.values()) p.reject(new Error(ev.message ?? "worker error"));
       this.pending.clear();
     };
+  }
+
+  setFetchSource(streamId: number, fn: (offset: number, length: number) => Promise<Uint8Array>): void {
+    this.fetchSources.set(streamId, fn);
+  }
+  removeFetchSource(streamId: number): void {
+    this.fetchSources.delete(streamId);
+  }
+
+  /** Answer a worker's byte-range request from the matching shared cache. */
+  private handleFetch(streamId: number, reqId: number, offset: number, length: number): void {
+    const src = this.fetchSources.get(streamId);
+    if (!src) {
+      this.worker.postMessage({ type: "fetchResult", reqId, error: "no fetch source" });
+      return;
+    }
+    src(offset, length)
+      .then((bytes) => {
+        // `bytes` is a fresh buffer (from BlockCache.read); transfer it.
+        const buf = bytes.buffer as ArrayBuffer;
+        this.worker.postMessage({ type: "fetchResult", reqId, bytes: buf }, [buf]);
+      })
+      .catch((err) => {
+        this.worker.postMessage({
+          type: "fetchResult",
+          reqId,
+          error: String(err?.message ?? err),
+        });
+      });
   }
 
   private send<T>(msg: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> {
@@ -90,6 +235,18 @@ class WorkerConnection {
 
   async open(bytes: ArrayBuffer): Promise<number> {
     const r = await this.send<{ handle: number }>({ type: "open", bytes }, [bytes]);
+    return r.handle;
+  }
+
+  async openStream(url: string, fileSize: number): Promise<number> {
+    const r = await this.send<{ handle: number }>({ type: "openStream", url, fileSize });
+    return r.handle;
+  }
+
+  /** Open a streaming handle that pulls bytes from the main thread (via a
+   * per-streamId fetch source). */
+  async openStreamBridged(fileSize: number, streamId: number): Promise<number> {
+    const r = await this.send<{ handle: number }>({ type: "openStream", fileSize, streamId });
     return r.handle;
   }
 
@@ -188,6 +345,8 @@ export class PooledGeoTIFF {
     private readonly pool: GeoTIFFWorkerPool,
     /** Per-worker handle for this file. */
     readonly handles: number[],
+    /** Streaming cache id, when opened via `fromUrl` (else undefined). */
+    private readonly streamId?: number,
   ) {}
 
   async getImage(index = 0): Promise<PooledGeoTIFFImage> {
@@ -198,11 +357,15 @@ export class PooledGeoTIFF {
 
   async close(): Promise<void> {
     await Promise.all(this.pool.connections.map((c, w) => c.close(this.handles[w])));
+    if (this.streamId !== undefined) this.pool.releaseStream(this.streamId);
   }
 }
 
 export class GeoTIFFWorkerPool {
   /** @internal */ connections: WorkerConnection[] = [];
+  /** @internal shared block caches for streaming reads, keyed by streamId. */
+  private caches = new Map<number, BlockCache>();
+  private nextStreamId = 1;
 
   private constructor() {}
 
@@ -246,9 +409,53 @@ export class GeoTIFFWorkerPool {
     return new PooledGeoTIFF(this, handles);
   }
 
+  /**
+   * Open a file in *streaming* mode across the pool with a single shared
+   * main-thread cache. Byte ranges are fetched once (coalesced + LRU-cached)
+   * and served to whichever worker needs them, so there is no cross-worker
+   * duplication and worker memory stays bounded (each worker drops its tiles
+   * after every read). This mirrors geotiff.js's Pool. `fileSize` is taken
+   * from a HEAD request when omitted.
+   */
+  async fromUrl(url: string, fileSize?: number): Promise<PooledGeoTIFF> {
+    let size = fileSize;
+    if (size === undefined) {
+      const head = await fetch(url, { method: "HEAD" });
+      size = Number(head.headers.get("content-length"));
+      if (!Number.isFinite(size) || size <= 0) {
+        throw new Error("could not determine file size (missing Content-Length)");
+      }
+    }
+    // One shared cache over the network fetcher, feeding every worker.
+    const fetcher: RangeFetcher = async (offset, length) => {
+      const res = await fetch(url, {
+        headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+      });
+      if (!res.ok && res.status !== 206) throw new Error(`range fetch failed: ${res.status}`);
+      return new Uint8Array(await res.arrayBuffer());
+    };
+    // One shared cache over the network fetcher, feeding every worker for this
+    // file. Routed by a unique streamId so concurrent opens don't collide.
+    const streamId = this.nextStreamId++;
+    const cache = new BlockCache(fetcher, size);
+    this.caches.set(streamId, cache);
+    for (const c of this.connections) c.setFetchSource(streamId, (o, l) => cache.read(o, l));
+    const handles = await Promise.all(
+      this.connections.map((c) => c.openStreamBridged(size!, streamId)),
+    );
+    return new PooledGeoTIFF(this, handles, streamId);
+  }
+
+  /** @internal Release a streaming cache + its per-connection fetch sources. */
+  releaseStream(streamId: number): void {
+    this.caches.delete(streamId);
+    for (const c of this.connections) c.removeFetchSource(streamId);
+  }
+
   destroy(): void {
     for (const c of this.connections) c.terminate();
     this.connections = [];
+    this.caches.clear();
   }
 }
 

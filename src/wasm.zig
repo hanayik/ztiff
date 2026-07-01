@@ -20,9 +20,16 @@ const geotiff = @import("root.zig");
 
 const allocator = std.heap.wasm_allocator;
 
+/// A parsed file handle. Two modes share this slot type:
+///   * in-memory  — `bytes` owns the whole file (staged by `gt_open`).
+///   * streaming  — `store` owns a set of fetched ranges; the host adds chunks
+///     and (re)parses / (re)reads until every needed range is present. See the
+///     `gt_stream_*` protocol below.
 const Handle = struct {
-    tiff: geotiff.GeoTIFF,
-    bytes: []u8,
+    tiff: ?geotiff.GeoTIFF = null,
+    bytes: ?[]u8 = null,
+    store: ?*geotiff.SliceStore = null,
+    chunks: std.ArrayListUnmanaged([]u8) = .empty,
 };
 
 const max_handles = 64;
@@ -74,8 +81,14 @@ export fn gt_open(ptr: [*]u8, len: usize) i32 {
 
 export fn gt_close(handle: i32) void {
     const h = handleAt(handle) orelse return;
-    h.tiff.deinit();
-    allocator.free(h.bytes);
+    if (h.tiff) |*t| t.deinit();
+    if (h.bytes) |b| allocator.free(b);
+    for (h.chunks.items) |c| allocator.free(c);
+    h.chunks.deinit(allocator);
+    if (h.store) |s| {
+        s.deinit(allocator);
+        allocator.destroy(s);
+    }
     handles[@intCast(handle)] = null;
 }
 
@@ -87,14 +100,123 @@ fn handleAt(handle: i32) ?*Handle {
 
 fn imageAt(handle: i32, index: i32) ?geotiff.Image {
     const h = handleAt(handle) orelse return null;
-    return h.tiff.getImage(@intCast(index)) catch null;
+    var t = &(h.tiff orelse return null);
+    return t.getImage(@intCast(index)) catch null;
+}
+
+// --- Streaming (range-fetch) protocol ---------------------------------------
+//
+// The browser cannot fetch synchronously, so parsing/reading drives the host:
+//
+//   h = gt_stream_open(fileSize)
+//   loop:
+//     code = gt_stream_parse(h)          // 0 ok, 1 need-more, <0 error
+//     if code == 1:
+//        off = gt_stream_needed_offset(h); len = gt_stream_needed_len(h)
+//        ptr = gt_alloc(len); <JS fetches [off, off+len) and copies into ptr>
+//        gt_stream_add_chunk(h, off, ptr, len)
+//        continue
+//   ... same need-more loop wraps gt_read_rasters (code -20 == need-more).
+//
+// `gt_tile_range` lets the host prefetch the exact bytes a read will touch and
+// avoid the per-tile retry round-trips.
+
+/// Result code for "a range must be fetched before this call can succeed".
+const NEED_MORE: i32 = -20;
+
+export fn gt_stream_open(file_size: f64) i32 {
+    const store = allocator.create(geotiff.SliceStore) catch return -1;
+    store.* = .{ .total_size = @intFromFloat(file_size) };
+    for (&handles, 0..) |*slot, i| {
+        if (slot.* == null) {
+            slot.* = .{ .store = store };
+            return @intCast(i);
+        }
+    }
+    store.deinit(allocator);
+    allocator.destroy(store);
+    return -1;
+}
+
+/// Register a staged range: `[ptr, ptr+len)` holds file bytes at `offset`.
+/// The handle takes ownership of `ptr` (must be from `gt_alloc`).
+export fn gt_stream_add_chunk(handle: i32, offset: f64, ptr: [*]u8, len: usize) i32 {
+    const h = handleAt(handle) orelse return -1;
+    const store = h.store orelse return -1;
+    const buf = ptr[0..len];
+    h.chunks.append(allocator, buf) catch return -1;
+    store.addChunk(allocator, @intFromFloat(offset), buf) catch return -1;
+    return 0;
+}
+
+/// Attempt to parse metadata from the currently-staged chunks.
+/// Returns 0 (done), 1 (need-more; query gt_stream_needed_*), or <0 (error).
+export fn gt_stream_parse(handle: i32) i32 {
+    const h = handleAt(handle) orelse return -1;
+    const store = h.store orelse return -1;
+    if (h.tiff != null) return 0; // already parsed
+    const tiff = geotiff.GeoTIFF.fromSource(allocator, store.source()) catch |err| {
+        return switch (err) {
+            error.OutOfBounds => 1,
+            error.OutOfMemory => -10,
+            else => -2,
+        };
+    };
+    h.tiff = tiff;
+    return 0;
+}
+
+export fn gt_stream_needed_offset(handle: i32) f64 {
+    const h = handleAt(handle) orelse return -1;
+    const store = h.store orelse return -1;
+    return @floatFromInt(store.needed_offset);
+}
+
+export fn gt_stream_needed_len(handle: i32) f64 {
+    const h = handleAt(handle) orelse return -1;
+    const store = h.store orelse return -1;
+    return @floatFromInt(store.needed_len);
+}
+
+/// Free all staged tile chunks for a streaming handle, keeping parsed metadata.
+/// A host with its own (shared) cache calls this after each read so a worker's
+/// resident memory stays bounded to the current read's tiles. Returns 0 on ok.
+export fn gt_stream_reset(handle: i32) i32 {
+    const h = handleAt(handle) orelse return -1;
+    const store = h.store orelse return -1;
+    for (h.chunks.items) |c| allocator.free(c);
+    h.chunks.clearRetainingCapacity();
+    store.clear();
+    return 0;
+}
+
+export fn gt_tile_width(handle: i32, index: i32) i32 {
+    const img = imageAt(handle, index) orelse return -1;
+    return @intCast(img.tileWidth());
+}
+
+export fn gt_tile_height(handle: i32, index: i32) i32 {
+    const img = imageAt(handle, index) orelse return -1;
+    return @intCast(img.tileHeight());
+}
+
+/// Write [offset, byteCount] (2 x f64) of the tile/strip backing grid cell
+/// (x, y) for `sample`. `byteCount == 0` means a sparse block (no fetch
+/// needed). Returns 0 on success.
+export fn gt_tile_range(handle: i32, index: i32, x: i32, y: i32, sample: i32, out_ptr: [*]f64) i32 {
+    const img = imageAt(handle, index) orelse return -1;
+    const r = img.tileByteRange(@intCast(x), @intCast(y), @intCast(sample));
+    out_ptr[0] = @floatFromInt(r.offset);
+    out_ptr[1] = @floatFromInt(r.byte_count);
+    return 0;
 }
 
 // --- Metadata queries --------------------------------------------------------
 
 export fn gt_image_count(handle: i32) i32 {
     const h = handleAt(handle) orelse return -1;
-    return @intCast(h.tiff.imageCount());
+    const t = &(h.tiff orelse return -1);
+    return @intCast(t.imageCount());
 }
 
 export fn gt_width(handle: i32, index: i32) i32 {
@@ -209,6 +331,7 @@ export fn gt_read_rasters(
         .interleave = interleave != 0,
     }) catch |err| {
         return switch (err) {
+            error.OutOfBounds => NEED_MORE,
             error.OutOfMemory => -10,
             error.UnsupportedCompression => -11,
             error.UnsupportedDataFormat => -12,

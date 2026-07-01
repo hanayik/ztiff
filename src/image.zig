@@ -1,7 +1,8 @@
 //! GeoTIFF sub-file image: raster reading over strips/tiles.
 //!
-//! Port of `geotiffimage.js` (the reading path). The whole TIFF is resident in
-//! memory, so tile/strip byte ranges are plain slices. Decoding flows:
+//! Port of `geotiffimage.js` (the reading path). Tile/strip bytes are fetched
+//! through a `Source` (in-memory zero-copy, or streamed on demand), so the
+//! whole file need not be resident. Decoding flows:
 //!   fetch block bytes -> decompress -> reverse predictor -> normalize ->
 //!   scatter samples into the output raster(s).
 //!
@@ -14,7 +15,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const globals = @import("globals.zig");
-const Reader = @import("reader.zig").Reader;
 const ifd_mod = @import("ifd.zig");
 const Ifd = ifd_mod.Ifd;
 const Value = ifd_mod.Value;
@@ -23,6 +23,8 @@ const jpeg = @import("jpeg.zig");
 const predictor = @import("predictor.zig");
 const ta = @import("typedarray.zig");
 const TypedArray = ta.TypedArray;
+const source_mod = @import("source.zig");
+const Source = source_mod.Source;
 
 const T = struct {
     // Tag ids used frequently.
@@ -67,12 +69,20 @@ pub const ReadOptions = struct {
 };
 
 pub const Image = struct {
-    reader: Reader,
+    source: Source,
+    little_endian: bool,
+    big_tiff: bool,
     ifd: *const Ifd,
     allocator: Allocator,
 
-    pub fn init(allocator: Allocator, reader: Reader, ifd: *const Ifd) Image {
-        return .{ .reader = reader, .ifd = ifd, .allocator = allocator };
+    pub fn init(allocator: Allocator, source: Source, little_endian: bool, big_tiff: bool, ifd: *const Ifd) Image {
+        return .{
+            .source = source,
+            .little_endian = little_endian,
+            .big_tiff = big_tiff,
+            .ifd = ifd,
+            .allocator = allocator,
+        };
     }
 
     // --- Geometry & metadata accessors --------------------------------------
@@ -196,27 +206,50 @@ pub const Image = struct {
 
     // --- Tile / strip retrieval ---------------------------------------------
 
+    /// Grid dimensions in tiles/strips.
+    pub fn tilesPerRow(self: Image) usize {
+        return std.math.divCeil(usize, self.width(), self.tileWidth()) catch 0;
+    }
+    pub fn tilesPerCol(self: Image) usize {
+        return std.math.divCeil(usize, self.height(), self.tileHeight()) catch 0;
+    }
+
+    /// The linear tile/strip index for grid cell (x, y) of the given sample's
+    /// plane, honouring planar configuration.
+    pub fn blockIndex(self: Image, x: usize, y: usize, sample: usize) usize {
+        const per_row = self.tilesPerRow();
+        if (self.planarConfiguration() == 1) return y * per_row + x;
+        return sample * per_row * self.tilesPerCol() + y * per_row + x;
+    }
+
+    pub const BlockRange = struct { offset: u64, byte_count: u64 };
+
+    /// Absolute file byte range of the tile/strip backing grid cell (x, y) for
+    /// `sample`. A `byte_count` of 0 denotes a sparse (missing) block that
+    /// decodes to the fill/nodata value without any file access. Streaming
+    /// hosts can use this to prefetch exactly the bytes a `readRasters` will
+    /// need before issuing the (synchronous) read.
+    pub fn tileByteRange(self: Image, x: usize, y: usize, sample: usize) BlockRange {
+        const index = self.blockIndex(x, y, sample);
+        if (self.isTiled()) {
+            return .{
+                .offset = @intCast(self.indexedValue(T.TileOffsets, index)),
+                .byte_count = @intCast(self.indexedValue(T.TileByteCounts, index)),
+            };
+        }
+        return .{
+            .offset = @intCast(self.indexedValue(T.StripOffsets, index)),
+            .byte_count = @intCast(self.indexedValue(T.StripByteCounts, index)),
+        };
+    }
+
     /// Decode one tile or strip into a freshly allocated byte buffer (already
     /// normalized & predictor-reversed).
     fn getTileOrStrip(self: Image, alloc: Allocator, x: usize, y: usize, sample: usize, scratch: []u8) ![]u8 {
-        const num_tiles_per_row = std.math.divCeil(usize, self.width(), self.tileWidth()) catch 0;
-        const num_tiles_per_col = std.math.divCeil(usize, self.height(), self.tileHeight()) catch 0;
-
         const planar = self.planarConfiguration();
-        const index = if (planar == 1)
-            y * num_tiles_per_row + x
-        else
-            sample * num_tiles_per_row * num_tiles_per_col + y * num_tiles_per_row + x;
-
-        var offset: u64 = undefined;
-        var byte_count: u64 = undefined;
-        if (self.isTiled()) {
-            offset = @intCast(self.indexedValue(T.TileOffsets, index));
-            byte_count = @intCast(self.indexedValue(T.TileByteCounts, index));
-        } else {
-            offset = @intCast(self.indexedValue(T.StripOffsets, index));
-            byte_count = @intCast(self.indexedValue(T.StripByteCounts, index));
-        }
+        const range = self.tileByteRange(x, y, sample);
+        const offset = range.offset;
+        const byte_count = range.byte_count;
 
         if (byte_count == 0) {
             const n_pixels = self.blockHeight(y) * self.tileWidth();
@@ -231,12 +264,19 @@ pub const Image = struct {
             return buf;
         }
 
-        const slice = self.reader.bytes[@intCast(offset) .. @intCast(offset + byte_count)];
+        const bpp_dec = if (planar == 2) self.sampleByteSize(sample) else self.bytesPerPixel();
+        const expected = self.blockHeight(y) * self.tileWidth() * bpp_dec;
+
+        // Fetch this block's compressed bytes through the source. Zero-copy for
+        // the in-memory case; a streaming source fetches exactly this range (or
+        // returns error.OutOfBounds recording the missing range for the host to
+        // supply and retry).
+        var slice_owned = false;
+        const slice = try self.source.fetch(alloc, offset, @intCast(byte_count), &slice_owned);
+        defer if (slice_owned) alloc.free(@constCast(slice));
 
         // decompress, hinting the exact decoded size and reusing `scratch` as
         // the streaming window (avoids a per-strip window allocation).
-        const bpp_dec = if (planar == 2) self.sampleByteSize(sample) else self.bytesPerPixel();
-        const expected = self.blockHeight(y) * self.tileWidth() * bpp_dec;
         var data = if (self.compressionId() == 7) blk: {
             // JPEG (7): the shared tables live in the JPEGTables tag; the block
             // is a second abbreviated stream that references them. Emitted
@@ -270,7 +310,7 @@ pub const Image = struct {
                 self.decoderTileHeight(),
                 bits_list,
                 planar,
-                self.reader.little_endian,
+                self.little_endian,
             );
         }
 
@@ -287,7 +327,7 @@ pub const Image = struct {
                 bits,
                 self.tileWidth(),
                 self.blockHeight(y),
-                self.reader.little_endian,
+                self.little_endian,
             );
             alloc.free(data);
             data = normalized;
@@ -333,6 +373,16 @@ pub const Image = struct {
 
         // Allocate output arrays.
         var arrays: []TypedArray = undefined;
+        // On error (including a streaming source's `error.OutOfBounds` retry),
+        // release any output arrays already allocated so the caller can retry
+        // without leaking.
+        var arrays_ready = false;
+        errdefer if (arrays_ready) {
+            for (arrays) |arr| switch (arr) {
+                inline else => |v| alloc.free(v),
+            };
+            alloc.free(arrays);
+        };
         if (options.interleave) {
             // Use the max format/bits across all samples.
             var max_format: u16 = 1;
@@ -355,6 +405,7 @@ pub const Image = struct {
                 if (options.fill_value) |fv| arrays[i].fill(fv);
             }
         }
+        arrays_ready = true;
 
         // Reusable decompression window, allocated once per read and shared by
         // every tile/strip (matters most for Zstd's multi-MB window).
@@ -507,7 +558,7 @@ pub const Image = struct {
             const e = self.rawCopyElemSize(i) orelse return null;
             if (e != es) return null;
         }
-        if (!(es == 1 or self.reader.little_endian == (builtin.cpu.arch.endian() == .little))) return null;
+        if (!(es == 1 or self.little_endian == (builtin.cpu.arch.endian() == .little))) return null;
         return es;
     }
 
@@ -604,7 +655,7 @@ pub const Image = struct {
         interleave: bool,
     ) void {
         const tw = self.tileWidth();
-        const little = self.reader.little_endian;
+        const little = self.little_endian;
         const b = self.blockBounds(x_tile, y_tile, window);
         const first_line_i: i64 = @intCast(b.first_line);
         const first_col_i: i64 = @intCast(b.first_col);

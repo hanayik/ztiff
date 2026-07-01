@@ -1,9 +1,11 @@
-//! Endian-aware reads over an in-memory byte buffer.
+//! Endian-aware reads over a (possibly windowed) byte buffer.
 //!
 //! Combines the roles of `dataslice.js` and `dataview64.js` from geotiff.js.
-//! Because the whole file lives in linear memory (the common case for the WASM
-//! target), offsets are absolute into the backing buffer — there is no slice
-//! windowing to track.
+//! A `Reader` is a view of the file bytes in `[base, base+bytes.len)`; all
+//! `*At` accessors take *absolute file offsets* and translate them relative to
+//! `base`. For the classic whole-file-in-memory case `base == 0` and the view
+//! spans the entire file; for streaming, a `Reader` wraps a single fetched
+//! slice (mirroring geotiff.js's `DataSlice.sliceOffset`).
 //!
 //! All functions are pure reads; the `Reader` itself is an immutable view.
 
@@ -13,24 +15,37 @@ pub const Reader = struct {
     bytes: []const u8,
     little_endian: bool,
     big_tiff: bool,
+    /// Absolute file offset of `bytes[0]`.
+    base: u64 = 0,
 
     pub fn init(bytes: []const u8, little_endian: bool, big_tiff: bool) Reader {
-        return .{ .bytes = bytes, .little_endian = little_endian, .big_tiff = big_tiff };
+        return .{ .bytes = bytes, .little_endian = little_endian, .big_tiff = big_tiff, .base = 0 };
+    }
+
+    /// A view whose first byte is at absolute file offset `base`.
+    pub fn initSlice(bytes: []const u8, base: u64, little_endian: bool, big_tiff: bool) Reader {
+        return .{ .bytes = bytes, .little_endian = little_endian, .big_tiff = big_tiff, .base = base };
+    }
+
+    /// Whether `[offset, offset+len)` (absolute) is fully within this view.
+    /// Mirrors `DataSlice.covers`.
+    pub fn covers(self: Reader, offset: u64, len: u64) bool {
+        return offset >= self.base and offset + len <= self.base + self.bytes.len;
     }
 
     fn slice(self: Reader, offset: u64, comptime n: usize) [n]u8 {
         var buf: [n]u8 = undefined;
-        const o: usize = @intCast(offset);
+        const o: usize = @intCast(offset - self.base);
         @memcpy(buf[0..], self.bytes[o .. o + n]);
         return buf;
     }
 
     pub fn u8At(self: Reader, offset: u64) u8 {
-        return self.bytes[@intCast(offset)];
+        return self.bytes[@intCast(offset - self.base)];
     }
 
     pub fn i8At(self: Reader, offset: u64) i8 {
-        return @bitCast(self.bytes[@intCast(offset)]);
+        return @bitCast(self.bytes[@intCast(offset - self.base)]);
     }
 
     pub fn u16At(self: Reader, offset: u64) u16 {
@@ -92,4 +107,14 @@ test "little vs big endian reads" {
     try std.testing.expectEqual(@as(u32, 0x04030201), le.u32At(0));
     try std.testing.expectEqual(@as(u32, 0x01020304), be.u32At(0));
     try std.testing.expectEqual(@as(u64, 0x0807060504030201), le.u64At(0));
+}
+
+test "windowed reader translates absolute offsets" {
+    const data = [_]u8{ 0xAA, 0xBB, 0x01, 0x02 };
+    // This buffer represents file bytes [100, 104).
+    const r = Reader.initSlice(&data, 100, true, false);
+    try std.testing.expect(r.covers(100, 4));
+    try std.testing.expect(!r.covers(100, 5));
+    try std.testing.expect(!r.covers(99, 1));
+    try std.testing.expectEqual(@as(u16, 0x0201), r.u16At(102));
 }

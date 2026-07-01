@@ -68,3 +68,64 @@ test("worker pool decodes match the in-thread decoder", async () => {
     }
   }
 });
+
+test("worker pool STREAMING (HTTP Range) matches the in-thread decoder", async () => {
+  // A tiny static server that honours Range requests over the fixtures.
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const name = decodeURIComponent(new URL(req.url).pathname.slice(1));
+      const buf = readFileSync(join(FIX, name));
+      const total = buf.byteLength;
+      if (req.method === "HEAD") {
+        return new Response(null, {
+          headers: { "content-length": String(total), "accept-ranges": "bytes" },
+        });
+      }
+      const range = req.headers.get("range");
+      if (range) {
+        const m = /bytes=(\d+)-(\d+)/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Math.min(Number(m[2]), total - 1);
+        const slice = buf.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            "content-range": `bytes ${start}-${end}/${total}`,
+            "content-length": String(slice.byteLength),
+          },
+        });
+      }
+      return new Response(buf, { headers: { "content-length": String(total) } });
+    },
+  });
+
+  const streamPool = await GeoTIFFWorkerPool.create(undefined, { size: 3, workerFactory });
+  try {
+    const files = ["stripped.tiff", "lzw.tiff", "deflate.tiff", "rgb.tiff", "tiled.tiff"];
+    const results = await Promise.all(
+      files.map(async (name) => {
+        const gt = await streamPool.fromUrl(`http://localhost:${server.port}/${name}`);
+        const img = await gt.getImage(0);
+        const raster = await img.readRasters();
+        await gt.close();
+        return { name, img, raster };
+      }),
+    );
+    for (const { name, img, raster } of results) {
+      const expected = inThread(name);
+      expect(img.getWidth()).toBe(expected.width);
+      expect(img.getHeight()).toBe(expected.height);
+      expect(raster.data.length).toBe(expected.data.length);
+      for (let s = 0; s < expected.data.length; s++) {
+        const n = expected.data[s].length;
+        for (const i of [0, (n / 2) | 0, n - 1]) {
+          expect(raster.data[s][i]).toBe(expected.data[s][i]);
+        }
+      }
+    }
+  } finally {
+    streamPool.destroy();
+    server.stop(true);
+  }
+});

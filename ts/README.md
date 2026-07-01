@@ -58,6 +58,65 @@ tiff.close();                                  // release WASM memory
 `readRasters` returns typed arrays sized to each sample's format/bit-depth
 (`Uint8Array`, `Int16Array`, `Float32Array`, …), exactly like geotiff.js.
 
+### Streaming very large images (tiled viewers, WSI slides)
+
+For gigapixel / whole-slide images you don't want the whole file in memory. In
+streaming mode only the byte ranges needed for metadata and for each
+`readRasters` window are fetched — mirroring geotiff.js's source-driven reading,
+adapted to the synchronous WASM boundary (the fetch is orchestrated from JS,
+with the core reporting exactly which range it needs).
+
+```ts
+import { fromUrl, fromBlob, fromSource } from "@hanayik/zig-geotiff";
+
+// From a URL (uses HTTP Range requests; server must support them):
+const tiff = await fromUrl("https://example.com/huge-slide.tif");
+const image = await tiff.getImage();
+console.log(image.getTileWidth(), image.getTileHeight());
+
+// A tiled viewer reads one tile-sized window at a time: only the tiles that
+// intersect the window are downloaded (once), never the whole file.
+const tile = await image.readRasters({ window: [x, y, x + tw, y + th] });
+tiff.close();
+
+// From a drag-and-dropped File / Blob (uses Blob.slice):
+const tiff2 = await fromBlob(file);
+
+// Or a fully custom range source: fetch exactly `length` bytes at `offset`.
+const tiff3 = await fromSource(
+  async (offset, length) => myRead(offset, length), // -> Uint8Array
+  totalFileSizeInBytes,
+);
+```
+
+Streamed decodes are byte-identical to the in-memory path. `readRasters`
+prefetches every tile/strip overlapping the requested window in one batch, so a
+windowed read is a single decode pass. Reading the *whole* image while streaming
+still works but naturally fetches every tile — prefer windowed reads.
+
+#### Streaming across the worker pool
+
+Streaming also works with `GeoTIFFWorkerPool`. Byte ranges are fetched **once**
+on the main thread through a shared coalescing + LRU block cache and served to
+whichever worker needs them (workers drop their tiles after each read, so their
+memory stays bounded). This mirrors geotiff.js's Pool: fetch once, decode in
+parallel, no cross-worker duplication.
+
+```ts
+import { GeoTIFFWorkerPool } from "@hanayik/zig-geotiff";
+
+const pool = await GeoTIFFWorkerPool.create(undefined, { size: 8 });
+const tiff = await pool.fromUrl("https://example.com/huge-slide.tif");
+const image = await tiff.getImage(0);
+// Independent tile windows decode in parallel (least-busy worker routing):
+const [a, b] = await Promise.all([
+  image.readRasters({ window: winA, interleave: true }),
+  image.readRasters({ window: winB, interleave: true }),
+]);
+await tiff.close();
+pool.destroy();
+```
+
 To reuse a single instance (or supply your own WASM bytes / a precompiled
 `WebAssembly.Module`), create a `WasmRunner` and pass it as the optional second
 argument:
@@ -123,13 +182,14 @@ see `src/runner.ts`.
 ## Files
 
 ```
-src/runner.ts        # WASM binding (WasmRunner)
+src/runner.ts        # WASM binding (WasmRunner) incl. streaming (openStream)
 src/wasm-inline.ts   # generated: embedded geotiff.wasm as base64 (git-ignored)
-src/core.ts          # geotiff.js-style facade (ZigGeoTIFF / fromArrayBuffer)
+src/core.ts          # geotiff.js-style facade (fromArrayBuffer / fromUrl / fromBlob / fromSource)
 src/worker.ts        # Web Worker entry (runs the WASM decoder)
 src/workerClient.ts  # main-thread pool/client (GeoTIFFWorkerPool)
 src/index.ts         # package entry / re-exports
 scripts/embed-wasm.mjs # embeds zig-out/bin/geotiff.wasm -> src/wasm-inline.ts
 tests/compare.test.ts# differential conformance vs npm `geotiff`
+tests/streaming.test.ts # streamed decode == in-memory decode (range-fetch protocol)
 tests/worker.test.ts # worker-pool smoke test
 ```

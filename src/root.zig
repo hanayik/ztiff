@@ -14,6 +14,7 @@ const std = @import("std");
 
 pub const globals = @import("globals.zig");
 pub const reader = @import("reader.zig");
+pub const source = @import("source.zig");
 pub const ifd = @import("ifd.zig");
 pub const compression = @import("compression.zig");
 pub const inflate = @import("inflate.zig");
@@ -36,11 +37,19 @@ pub const Image = image.Image;
 pub const Raster = image.Raster;
 pub const ReadOptions = image.ReadOptions;
 pub const TypedArray = typedarray.TypedArray;
+pub const Source = source.Source;
+pub const MemorySource = source.MemorySource;
+pub const SliceStore = source.SliceStore;
+
+/// Native, synchronous file-backed source (positioned reads). Not usable on
+/// `wasm32-freestanding` (no filesystem); the WASM host streams via `SliceStore`.
+pub const FileSource = @import("filesource.zig").FileSource;
 
 test {
     // Pull in the inline tests of every module.
     _ = globals;
     _ = reader;
+    _ = source;
     _ = ifd;
     _ = compression;
     _ = inflate;

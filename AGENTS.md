@@ -17,9 +17,12 @@ decoder) targeting native macOS ARM and WebAssembly.
   `geotiff` package (installed in `ts/node_modules`), run against the *same*
   GDAL files by the differential harness `ts/tests/compare.test.ts`. After any
   change run the Zig unit tests **and** that harness.
-- **The whole file lives in memory.** Unlike geotiff.js (async `source.fetch`),
-  we operate on a single `[]const u8`. There is no lazy/deferred tag loading —
-  every IFD value is decoded eagerly. This simplifies everything; keep it so.
+- **Bytes come from a `Source`, not necessarily a whole-file buffer.** The whole
+  file *may* be resident (`MemorySource`, the default via `fromBytes`), but the
+  reader is written against `src/source.zig`'s `Source` abstraction so metadata
+  and tiles are fetched on demand. This mirrors geotiff.js's `source.fetch`.
+  Native code can stream from disk (`FileSource`, positioned reads); the browser
+  streams via the WASM `gt_stream_*` retry protocol (see *Streaming* below).
 - **Common gotchas** are under *Pitfalls* at the bottom — skim them before
   debugging "wrong output" or a hang (it is usually voxel/sample order,
   endianness, a `@intCast` overflow, or an arena-vs-freeing-allocator leak).
@@ -46,16 +49,26 @@ decoder) targeting native macOS ARM and WebAssembly.
 
 ## Architecture
 
-- `src/tiff.zig` — `GeoTIFF.fromBytes`: BOM/magic, classic vs BigTIFF, walks the
-  IFD chain into `ifds`. Owns an arena backing all decoded tag values. Also the
-  geo helpers (`getOrigin`/`getResolution`/`getBoundingBox`/`getTiePoints`).
+- `src/source.zig` — the `Source` byte-range abstraction (geotiff.js's
+  `BaseSource`). `read`/`peek`/`size`; `MemorySource` (whole buffer resident,
+  zero-copy peeks) and `SliceStore` (a set of fetched ranges that records the
+  missing range on a miss, for the streaming retry protocol). `FileSource`
+  (`src/filesource.zig`, native only) does synchronous positioned reads.
+- `src/tiff.zig` — `GeoTIFF.fromSource` (and the `fromBytes` memory-source
+  wrapper): BOM/magic, classic vs BigTIFF, walks the IFD chain, fetching each
+  directory (and external tag values) on demand. Owns an arena backing all
+  decoded tag values. Also the geo helpers
+  (`getOrigin`/`getResolution`/`getBoundingBox`/`getTiePoints`).
 - `src/image.zig` — `Image.readRasters` / `readInto` / `getTileOrStrip`. The
-  decode flow per block: fetch slice → `compression.decode` → reverse predictor
-  → `normalizeArray` (sub-byte) → scatter samples into output `TypedArray`s.
-  Handles strips/tiles, planar config 1 & 2, windows, interleave. For planar 1 a
-  tile is decoded **once** and reused across samples (don't regress this).
-- `src/ifd.zig` — `parseIfdAt` + the `Value` tagged union (typed slices) with
-  `floatAt`/`intAt` coercion accessors.
+  decode flow per block: fetch slice **through the `Source`** → `compression.decode`
+  → reverse predictor → `normalizeArray` (sub-byte) → scatter samples into output
+  `TypedArray`s. `tileByteRange`/`blockIndex` expose a block's file range so a
+  streaming host can prefetch exactly what a window needs. Handles strips/tiles,
+  planar config 1 & 2, windows, interleave. For planar 1 a tile is decoded
+  **once** and reused across samples (don't regress this).
+- `src/ifd.zig` — `parseIfdAt(arena, source, le, big_tiff, offset)` (source-driven,
+  a port of `parseFileDirectoryAt`) + the `Value` tagged union (typed slices)
+  with `floatAt`/`intAt` coercion accessors.
 - `src/compression.zig` — codecs. `decode(alloc, compression, input, scratch,
   expected)`: `scratch` is a reusable window (sized by `scratchSize`, allocated
   once per read), `expected` preallocates the output. LZW is a faithful port of
@@ -67,7 +80,9 @@ decoder) targeting native macOS ARM and WebAssembly.
   geotiff.js's `jpeg.js` (no colour transform; used from `image.zig`).
 - `src/predictor.zig` — predictor 2 (8/16/32-bit) and 3 (float), in place.
 - `src/typedarray.zig` — `TypedArray` union + `alloc`/`set`/`get`/`bytes`.
-- `src/reader.zig` — endian-aware reads over the buffer.
+- `src/reader.zig` — endian-aware reads over a fetched slice; carries a `base`
+  (absolute file offset of `bytes[0]`) and `covers`, mirroring geotiff.js's
+  `DataSlice`.
 - `src/globals.zig` — field types, the tag dictionary, photometric, GeoKey names.
 - `src/main.zig` — native CLI via `std.process.Init`; reads a file, prints
   metadata + per-sample raster min/max/sum (a quick diff fingerprint).
@@ -75,6 +90,29 @@ decoder) targeting native macOS ARM and WebAssembly.
   `gt_alloc`/`gt_open`/metadata getters/`gt_read_rasters`/`gt_result_*`. Outputs
   are exposed zero-copy (ptr + dtype + len). Uses the **freeing** wasm allocator
   for the read path (see Pitfalls) and frees result arrays in `clearResult`.
+  Streaming: `gt_stream_open`/`gt_stream_add_chunk`/`gt_stream_parse`/
+  `gt_stream_needed_offset|len` + `gt_tile_range` drive the JS-orchestrated
+  range-fetch retry loop (`error.OutOfBounds` → `NEED_MORE`).
+
+## Streaming (don't assume the whole file is resident)
+
+The reader fetches metadata and tile bytes through a `Source`. Two front-ends:
+
+- **Native (`FileSource`):** truly synchronous positioned reads (via
+  `std.Io.File.readPositionalAll`). `geotiff --stream <file>` exercises it; it
+  streams only the ranges a read touches.
+- **Browser (WASM):** JS `fetch` is async but WASM calls are sync, so the core
+  can't fetch itself. Any operation needing an absent range returns
+  `error.OutOfBounds`; `SliceStore` records the exact missing range; the WASM
+  layer surfaces it (`gt_stream_parse` → 1, `gt_read_rasters` → `NEED_MORE`).
+  The JS runner fetches that range, stages it with `gt_stream_add_chunk`, and
+  retries. For reads, the TS `readRastersStream` first **prefetches** every
+  tile/strip overlapping the window (via `gt_tile_range`) so the decode is a
+  single pass — otherwise each missing tile would restart the read (O(tiles²)).
+
+When adding a decode path, keep it `Source`-agnostic: fetch block bytes via
+`self.source.fetch(...)` (zero-copy `peek` for memory, a copy for streaming),
+never index a whole-file buffer.
 - `ts/` — the TypeScript package: `runner.ts` (WASM binding), `core.ts`
   (geotiff.js-style facade), `worker.ts` + `workerClient.ts` (Web Worker pool).
   The compiled `geotiff.wasm` is **embedded** as base64 in `wasm-inline.ts`

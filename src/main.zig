@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const geotiff = @import("geotiff");
+const FileSource = geotiff.FileSource;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -16,29 +17,50 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
 
     const argv = try init.minimal.args.toSlice(arena);
-    if (argv.len < 2) {
+    if (argv.len < 2 or (std.mem.eql(u8, argv[1], "--stream") and argv.len < 3)) {
         std.debug.print(
             \\zig-geotiff — a pure-Zig GeoTIFF reader
             \\
-            \\Usage: geotiff <file.tif> [image-index]
+            \\Usage: geotiff [--stream] <file.tif> [image-index]
+            \\
+            \\  --stream   parse metadata and read rasters via positioned file
+            \\             reads instead of loading the whole file into memory.
             \\
         , .{});
         return error.TooFewArguments;
     }
 
     const path = argv[1];
-    const image_index: usize = if (argv.len >= 3)
-        try std.fmt.parseInt(usize, argv[2], 10)
+    // `geotiff --stream <file> [index]` opens the file as a synchronous,
+    // positioned-read source and streams only the byte ranges it needs —
+    // demonstrating that the whole file never has to be resident.
+    const stream = std.mem.eql(u8, path, "--stream");
+    const file_path = if (stream) argv[2] else path;
+    const idx_arg: usize = if (stream) 3 else 2;
+    const image_index: usize = if (argv.len > idx_arg)
+        try std.fmt.parseInt(usize, argv[idx_arg], 10)
     else
         0;
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
-    defer gpa.free(bytes);
+    var file_source: FileSource = undefined;
+    var opened: ?std.Io.File = null;
+    defer if (opened) |f| f.close(io);
 
-    var tiff = try geotiff.GeoTIFF.fromBytes(gpa, bytes);
+    var tiff = blk: {
+        if (stream) {
+            const f = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+            opened = f;
+            file_source = try FileSource.init(f, io);
+            break :blk try geotiff.GeoTIFF.fromSource(gpa, file_source.source());
+        } else {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file_path, gpa, .unlimited);
+            // Leaked deliberately for the lifetime of `tiff` (freed at exit).
+            break :blk try geotiff.GeoTIFF.fromBytes(gpa, bytes);
+        }
+    };
     defer tiff.deinit();
 
-    std.debug.print("file: {s}\n", .{path});
+    std.debug.print("file: {s}{s}\n", .{ file_path, if (stream) " (streaming)" else "" });
     std.debug.print("little_endian: {}  big_tiff: {}  images: {d}\n", .{
         tiff.little_endian, tiff.big_tiff, tiff.imageCount(),
     });
@@ -61,6 +83,12 @@ pub fn main(init: std.process.Init) !void {
     } else |_| {}
 
     const raster = try image.readRasters(gpa, .{});
+    defer {
+        for (raster.data) |arr| switch (arr) {
+            inline else => |v| gpa.free(v),
+        };
+        gpa.free(raster.data);
+    }
     std.debug.print("raster: {d}x{d} samples={d}\n", .{ raster.width, raster.height, raster.samples });
     for (raster.data, 0..) |arr, s| {
         var min: f64 = std.math.inf(f64);

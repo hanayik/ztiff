@@ -1,16 +1,20 @@
 //! Image File Directory (IFD) parsing and the tag value model.
 //!
-//! Mirrors `imagefiledirectory.js`. Since the whole file is resident in memory,
-//! there is no deferred/lazy loading: every tag value is decoded eagerly into a
-//! typed slice allocated from a caller-supplied (arena) allocator. The parser
-//! is otherwise a faithful port, including the inline-vs-external value
-//! encoding rule and BigTIFF entry sizing.
+//! Mirrors `imagefiledirectory.js` / `parseFileDirectoryAt`. Parsing is
+//! source-driven: the directory block is fetched through a `Source`, and each
+//! external tag value is read from that block when it covers the range or
+//! fetched as a dedicated slice otherwise. Every tag value is decoded eagerly
+//! into a typed slice allocated from a caller-supplied (arena) allocator. The
+//! parser is a faithful port, including the inline-vs-external value encoding
+//! rule and BigTIFF entry sizing.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const globals = @import("globals.zig");
 const FieldType = globals.FieldType;
 const Reader = @import("reader.zig").Reader;
+const source_mod = @import("source.zig");
+const Source = source_mod.Source;
 
 /// A decoded tag value, kept in its natural typed representation.
 pub const Value = union(enum) {
@@ -191,15 +195,48 @@ fn readValues(arena: Allocator, reader: Reader, field_type: FieldType, count: us
     }
 }
 
-/// Parse the IFD located at absolute byte `offset`.
-pub fn parseIfdAt(arena: Allocator, reader: Reader, offset: u64) !Ifd {
-    const entry_size: u64 = if (reader.big_tiff) 20 else 12;
-    const offset_size: u64 = if (reader.big_tiff) 8 else 2;
+/// Fetch `[offset, offset+len)` from `source` and wrap it in a `Reader` whose
+/// absolute base is `offset`. Zero-copy when the source can peek; otherwise the
+/// bytes are copied into `arena`. A `error.OutOfBounds` here propagates up so a
+/// streaming host can fetch the missing range and retry the whole parse.
+fn sliceReader(
+    arena: Allocator,
+    source: Source,
+    little_endian: bool,
+    big_tiff: bool,
+    offset: u64,
+    len: usize,
+) !Reader {
+    var owned = false;
+    const buf = try source.fetch(arena, offset, len, &owned);
+    return Reader.initSlice(buf, offset, little_endian, big_tiff);
+}
 
-    const num_entries: u64 = if (reader.big_tiff)
-        reader.u64At(offset)
+/// Parse the IFD located at absolute byte `offset`, fetching only the ranges it
+/// needs from `source`. Faithful port of geotiff.js `parseFileDirectoryAt`:
+/// fetch the directory block, then resolve each external tag value from that
+/// block when it covers the range, else fetch a dedicated slice.
+pub fn parseIfdAt(
+    arena: Allocator,
+    source: Source,
+    little_endian: bool,
+    big_tiff: bool,
+    offset: u64,
+) !Ifd {
+    const entry_size: u64 = if (big_tiff) 20 else 12;
+    const offset_size: u64 = if (big_tiff) 8 else 2;
+    const next_ptr_size: u64 = if (big_tiff) 8 else 4;
+
+    // Read the entry-count field first (2 or 8 bytes).
+    const count_rdr = try sliceReader(arena, source, little_endian, big_tiff, offset, @intCast(offset_size));
+    const num_entries: u64 = if (big_tiff)
+        count_rdr.u64At(offset)
     else
-        reader.u16At(offset);
+        count_rdr.u16At(offset);
+
+    // Fetch the whole directory: count + entries + next-IFD pointer.
+    const dir_size: u64 = offset_size + entry_size * num_entries + next_ptr_size;
+    const reader = try sliceReader(arena, source, little_endian, big_tiff, offset, @intCast(dir_size));
 
     var entries = try std.ArrayList(Entry).initCapacity(arena, @intCast(num_entries));
 
@@ -211,7 +248,7 @@ pub fn parseIfdAt(arena: Allocator, reader: Reader, offset: u64) !Ifd {
     }) {
         const field_tag = reader.u16At(i);
         const field_type: FieldType = @enumFromInt(reader.u16At(i + 2));
-        const type_count: u64 = if (reader.big_tiff)
+        const type_count: u64 = if (big_tiff)
             reader.u64At(i + 4)
         else
             reader.u32At(i + 4);
@@ -219,15 +256,23 @@ pub fn parseIfdAt(arena: Allocator, reader: Reader, offset: u64) !Ifd {
         const fts = field_type.size();
         if (fts == 0) continue; // unknown field type: skip, like a tolerant reader
 
-        const value_offset = i + (if (reader.big_tiff) @as(u64, 12) else 8);
-        const inline_cap: u64 = if (reader.big_tiff) 8 else 4;
+        const value_offset = i + (if (big_tiff) @as(u64, 12) else 8);
+        const inline_cap: u64 = if (big_tiff) 8 else 4;
 
-        const data_offset = if (fts * type_count <= inline_cap)
-            value_offset
-        else
-            reader.offsetAt(value_offset);
-
-        const value = try readValues(arena, reader, field_type, @intCast(type_count), data_offset);
+        var value: Value = undefined;
+        if (fts * type_count <= inline_cap) {
+            value = try readValues(arena, reader, field_type, @intCast(type_count), value_offset);
+        } else {
+            const actual_offset = reader.offsetAt(value_offset);
+            const length = fts * type_count;
+            if (reader.covers(actual_offset, length)) {
+                value = try readValues(arena, reader, field_type, @intCast(type_count), actual_offset);
+            } else {
+                // External value range not in the directory slice: fetch it.
+                const vrdr = try sliceReader(arena, source, little_endian, big_tiff, actual_offset, @intCast(length));
+                value = try readValues(arena, vrdr, field_type, @intCast(type_count), actual_offset);
+            }
+        }
         try entries.append(arena, .{ .tag = field_tag, .type = field_type, .value = value });
     }
 

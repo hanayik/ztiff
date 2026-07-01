@@ -112,6 +112,41 @@ The TypeScript package runs all of this inside Web Workers, and the decoder is
 stateless per call, so a worker **pool** scales near-linearly across
 tiles/images.
 
+### Future optimizations
+
+Ideas not yet implemented, roughly in order of expected impact. All are meant to
+help **both** stripped and tiled layouts — avoid overfitting to one.
+
+- **Decoded-block LRU cache (highest ROI, format-agnostic).** Cache the
+  *decoded* (post-predictor/normalize) strip/tile keyed by block index and
+  reuse it across `readRasters` calls — mirroring geotiff.js's per-image tile
+  cache (`this.tiles[index]`, its `cache` option). This removes redundant
+  decode whenever windows share a block: for **stripped** images a "tile" is a
+  full-width strip, so every column of a square-tile grid re-inflates the same
+  strips; for **tiled** images any overlapping or tile-unaligned window
+  re-decodes shared native tiles. The decode unit is `getTileOrStrip` in
+  `src/image.zig`, but `Image` is per-read/stateless, so the cache must live on
+  the handle (`Handle` in `src/wasm.zig`, per-worker in the pool) and be
+  threaded into `readRasters`. It is independent of the source bytes, so it
+  composes with the streaming path and the per-read chunk reset (a cached block
+  needs neither a fetch nor a re-decode). Must be **LRU-bounded by bytes**
+  (decoded RGB is larger than the compressed input) with a knob to size/disable
+  it.
+- **WASM SIMD for the compute-bound codecs.** Enable `simd128` (+`bulk_memory`)
+  on the wasm target in `build.zig` and vectorize the hot loops with `@Vector`:
+  the baseline-JPEG IDCT/colour in `src/jpeg.zig` (the dominant cost for tiled
+  whole-slide JPEG imagery) and the horizontal differencing in
+  `src/predictor.zig`. Little benefit for pure DEFLATE (inflate is inherently
+  serial), large benefit for JPEG slides.
+- **Batch multiple windows per worker message.** A tiled viewer issues one
+  `readRasters` (and one `postMessage`) per tile; batching several windows into
+  one worker request amortizes the message + WASM-boundary + output-allocation
+  overhead when many small tiles are read. Touches `ts/src/worker.ts` and
+  `ts/src/workerClient.ts`.
+- **Tune the shared block cache** (`ts/src/workerClient.ts` `BlockCache` in
+  `fromUrl`): block size vs. request count vs. over-fetch, and the LRU byte
+  budget — matters most for remote/high-latency sources.
+
 ## License
 
 MIT (matching geotiff.js).
