@@ -7,16 +7,19 @@ close to a drop-in replacement for reading.
 
 ## Install / build
 
-The package ships the compiled `geotiff.wasm` plus typings in `dist/`.
+The compiled `geotiff.wasm` is **embedded** in the JS bundle (base64), so the
+package is self-contained — consumers never fetch or supply a separate binary.
 
 ```bash
 bun install
-bun run build        # builds the Zig WASM, compiles TS -> dist/
+bun run build        # builds the Zig WASM, embeds it, compiles TS -> dist/
 bun test ./tests     # differential tests vs the reference `geotiff` package
 ```
 
-The caller always supplies the WASM bytes to the runner/pool, so this module
-contains no fetch/file logic and works in browsers, Bun and Node.
+The build runs `scripts/embed-wasm.mjs` (via the `generate:wasm` /
+`prebuild` / `pretest` hooks) which reads `zig-out/bin/geotiff.wasm` and writes
+`src/wasm-inline.ts` (git-ignored). Works in browsers, Bun and Node with no
+runtime-specific fetch/file logic.
 
 ## Three layers of API
 
@@ -27,15 +30,11 @@ contains no fetch/file logic and works in browsers, Bun and Node.
 ### 1. geotiff.js-style API (main thread)
 
 ```ts
-import { WasmRunner, fromArrayBuffer } from "@hanayik/zig-geotiff";
-import wasmUrl from "@hanayik/zig-geotiff/geotiff.wasm";
+import { fromArrayBuffer } from "@hanayik/zig-geotiff";
 
-// Provide the WASM bytes however your environment fetches them.
-const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
-const runner = await WasmRunner.init(wasmBytes);
-
+// No WASM source needed — the module is embedded in the bundle.
 const resp = await fetch("example.tif");
-const tiff = await fromArrayBuffer(await resp.arrayBuffer(), runner);
+const tiff = await fromArrayBuffer(await resp.arrayBuffer());
 
 const image = await tiff.getImage();          // first sub-file (IFD 0)
 console.log(image.getWidth(), image.getHeight(), image.getSamplesPerPixel());
@@ -59,6 +58,18 @@ tiff.close();                                  // release WASM memory
 `readRasters` returns typed arrays sized to each sample's format/bit-depth
 (`Uint8Array`, `Int16Array`, `Float32Array`, …), exactly like geotiff.js.
 
+To reuse a single instance (or supply your own WASM bytes / a precompiled
+`WebAssembly.Module`), create a `WasmRunner` and pass it as the optional second
+argument:
+
+```ts
+import { WasmRunner, fromArrayBuffer } from "@hanayik/zig-geotiff";
+
+const runner = await WasmRunner.init();          // embedded WASM (default)
+// const runner = await WasmRunner.init(myBytes); // or your own bytes/module
+const tiff = await fromArrayBuffer(buffer, runner);
+```
+
 ### 2. Web Worker pool (off the main thread)
 
 Decoding heavy/compressed imagery off the UI thread, parallelized across cores:
@@ -66,10 +77,9 @@ Decoding heavy/compressed imagery off the UI thread, parallelized across cores:
 ```ts
 import { GeoTIFFWorkerPool } from "@hanayik/zig-geotiff";
 
-const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
-
-// Each worker gets its own WASM instance. Defaults to navigator.hardwareConcurrency.
-const pool = await GeoTIFFWorkerPool.create(wasmBytes, { size: 4 });
+// Each worker uses its own embedded WASM instance. Defaults to
+// navigator.hardwareConcurrency. Pass bytes as the first arg to override.
+const pool = await GeoTIFFWorkerPool.create(undefined, { size: 4 });
 
 const bytes = await (await fetch("example.tif")).arrayBuffer();
 const tiff = await pool.fromArrayBuffer(bytes);  // opened on every worker
@@ -90,7 +100,7 @@ pool.destroy();
 Bundlers that need an explicit worker entry can pass a `workerFactory`:
 
 ```ts
-const pool = await GeoTIFFWorkerPool.create(wasmBytes, {
+const pool = await GeoTIFFWorkerPool.create(undefined, {
   size: 4,
   workerFactory: () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
 });
@@ -106,18 +116,20 @@ see `src/runner.ts`.
 
 - Reading only (no writing). `readRGB` colorspace conversions are available in
   the Zig core; the TS facade currently exposes `readRasters` + metadata.
-- JPEG, LERC and WebP compression are not yet supported (planned).
-- `fromArrayBuffer` takes the `WasmRunner` as a second argument (the library is
-  runtime-agnostic and never fetches the WASM itself).
+- JPEG (baseline) is supported; LERC and WebP compression are not yet (planned).
+- `fromArrayBuffer` uses the embedded WASM by default; pass a `WasmRunner` as the
+  optional second argument to reuse an instance or supply your own bytes.
 
 ## Files
 
 ```
 src/runner.ts        # WASM binding (WasmRunner)
+src/wasm-inline.ts   # generated: embedded geotiff.wasm as base64 (git-ignored)
 src/core.ts          # geotiff.js-style facade (ZigGeoTIFF / fromArrayBuffer)
 src/worker.ts        # Web Worker entry (runs the WASM decoder)
 src/workerClient.ts  # main-thread pool/client (GeoTIFFWorkerPool)
 src/index.ts         # package entry / re-exports
+scripts/embed-wasm.mjs # embeds zig-out/bin/geotiff.wasm -> src/wasm-inline.ts
 tests/compare.test.ts# differential conformance vs npm `geotiff`
 tests/worker.test.ts # worker-pool smoke test
 ```

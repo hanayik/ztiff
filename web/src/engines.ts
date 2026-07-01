@@ -15,8 +15,7 @@ import {
   fromArrayBuffer as zigFromArrayBuffer,
   GeoTIFFWorkerPool,
 } from "@hanayik/zig-geotiff";
-// Vite resolves the freshly-built WASM sitting next to the TS sources.
-import wasmUrl from "../../ts/src/geotiff.wasm?url";
+// The WASM is embedded in the package; no separate binary to fetch.
 
 export interface LevelInfo {
   index: number;
@@ -45,15 +44,6 @@ export interface Engine {
 }
 
 export type EngineMode = "main" | "pool";
-
-/** Fetch the WASM bytes once and cache the promise. */
-let wasmBytesPromise: Promise<ArrayBuffer> | null = null;
-function getWasmBytes(): Promise<ArrayBuffer> {
-  if (!wasmBytesPromise) {
-    wasmBytesPromise = fetch(wasmUrl).then((r) => r.arrayBuffer());
-  }
-  return wasmBytesPromise;
-}
 
 /** Vite bundles the zig worker from the sibling TS package. */
 function zigWorkerFactory(): Worker {
@@ -163,10 +153,8 @@ export class ZigGeoTiffEngine implements Engine {
 
   private static async getRunner(): Promise<WasmRunner> {
     if (!ZigGeoTiffEngine.runnerPromise) {
-      ZigGeoTiffEngine.runnerPromise = (async () => {
-        const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
-        return WasmRunner.init(wasmBytes);
-      })();
+      // Uses the WASM embedded in the package.
+      ZigGeoTiffEngine.runnerPromise = WasmRunner.init();
     }
     return ZigGeoTiffEngine.runnerPromise;
   }
@@ -218,8 +206,8 @@ export class ZigGeoTiffPoolEngine implements Engine {
   constructor(private readonly poolSize: number) {}
 
   async open(bytes: ArrayBuffer): Promise<LevelInfo[]> {
-    const wasmBytes = await getWasmBytes();
-    this.pool = await GeoTIFFWorkerPool.create(wasmBytes, {
+    // Workers use their embedded WASM (no bytes passed).
+    this.pool = await GeoTIFFWorkerPool.create(undefined, {
       size: this.poolSize,
       workerFactory: zigWorkerFactory,
     });

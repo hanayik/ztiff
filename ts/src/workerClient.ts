@@ -82,8 +82,9 @@ class WorkerConnection {
     });
   }
 
-  init(wasm: ArrayBuffer): Promise<void> {
-    // Copy (no transfer) so every worker can receive the same bytes.
+  init(wasm?: ArrayBuffer): Promise<void> {
+    // Copy (no transfer) so every worker can receive the same bytes. When
+    // `wasm` is omitted, workers use the WASM embedded in their own bundle.
     return this.send({ type: "init", wasm }).then(() => undefined);
   }
 
@@ -205,7 +206,10 @@ export class GeoTIFFWorkerPool {
 
   private constructor() {}
 
-  static async create(wasmBytes: ArrayBuffer | Uint8Array, options: PoolOptions = {}): Promise<GeoTIFFWorkerPool> {
+  static async create(
+    wasmBytes?: ArrayBuffer | Uint8Array,
+    options: PoolOptions = {},
+  ): Promise<GeoTIFFWorkerPool> {
     const pool = new GeoTIFFWorkerPool();
     const size =
       options.size ??
@@ -217,8 +221,11 @@ export class GeoTIFFWorkerPool {
     for (let i = 0; i < size; i++) {
       pool.connections.push(new WorkerConnection(factory()));
     }
-    // Each worker needs its own standalone copy of the WASM bytes.
-    await Promise.all(pool.connections.map((c) => c.init(freshCopy(wasmBytes))));
+    // When no bytes are supplied, workers use their embedded WASM. Otherwise
+    // each worker needs its own standalone copy of the WASM bytes.
+    await Promise.all(
+      pool.connections.map((c) => c.init(wasmBytes ? freshCopy(wasmBytes) : undefined)),
+    );
     return pool;
   }
 

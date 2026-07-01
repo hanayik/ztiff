@@ -8,7 +8,7 @@ decoder inside Web Workers.
 
 The entire reading pipeline is pure Zig with **no C dependencies**: TIFF /
 BigTIFF parsing, IFD/tag decoding, decompression (raw, LZW, PackBits,
-Deflate via `std.compress.flate`, Zstandard via `std.compress.zstd`),
+Deflate via our own `src/inflate.zig`, Zstandard via `std.compress.zstd`),
 predictors, sub-byte normalization, float16, and RGB conversion. The same
 source compiles natively and to `wasm32-freestanding`.
 
@@ -23,8 +23,8 @@ WASM build and compares every sample. **All in-scope fixtures match exactly**
 ### Supported
 
 - Classic TIFF and BigTIFF, little- and big-endian.
-- Compression: none (1), LZW (5), Deflate / Adobe Deflate (8 / 32946),
-  PackBits (32773), Zstandard (50000).
+- Compression: none (1), LZW (5), JPEG (7, baseline DCT), Deflate / Adobe
+  Deflate (8 / 32946), PackBits (32773), Zstandard (50000).
 - Strips and tiles; planar configurations 1 (chunky) and 2 (separate).
 - Sample formats: unsigned int, signed int, float (incl. float16); 1–64 bits,
   including sub-byte / n-bit normalization.
@@ -35,7 +35,7 @@ WASM build and compares every sample. **All in-scope fixtures match exactly**
 
 ### Not yet supported
 
-- JPEG (6/7), LERC (34887), WebP (50001). These are planned features (geotiff.js
+- Old-style JPEG (6), LERC (34887), WebP (50001). These are planned features (geotiff.js
   supports them). Until they land, files using these codecs are detected and
   reported as unsupported rather than mis-decoded.
 
@@ -48,6 +48,8 @@ src/
   reader.zig         # endian-aware reads over an in-memory buffer
   ifd.zig            # IFD parsing + the tag Value model
   compression.zig    # raw / LZW / PackBits / Deflate / Zstd decoders
+  inflate.zig        # in-memory DEFLATE/zlib inflate (zlib inftrees/inffast port)
+  jpeg.zig           # baseline JPEG decoder (byte-exact port of jpeg.js)
   predictor.zig      # horizontal & floating-point prediction reversal
   typedarray.zig     # tagged-union output buffers (JS-like coercion)
   image.zig          # GeoTIFFImage: readRasters over strips/tiles
@@ -94,14 +96,17 @@ geotiff.js:
 |---------------------------|-----------------------|
 | uncompressed / raw samples (RGB, float, int) | ~2–3× |
 | LZW, PackBits             | ~2× |
-| Deflate                   | ~0.8× (slower)        |
+| Deflate                   | ~1.1–1.5× |
 
 We beat the reference on most paths because the WASM core does tight typed
-scatter loops instead of per-sample JS reads. The exception is **Deflate**: the
-reference uses [pako](https://github.com/nodeca/pako), a heavily hand-tuned JS
-inflate, whereas we use `std.compress.flate`. Decoding is CPU-bound there; the
-decoder is otherwise allocation-light (one reusable decompression window per
-read).
+scatter loops instead of per-sample JS reads. **Deflate** used to be our weak
+spot (the reference uses [pako](https://github.com/nodeca/pako), a heavily
+hand-tuned JS inflate, and `std.compress.flate` was ~1.5× slower). We now ship
+our own in-memory DEFLATE (`src/inflate.zig`, a zlib `inftrees`/`inffast` port
+specialized for whole-block-in-memory + known output size), which is ~1.5×
+faster than pako on small strips and ~1.1× on large ones. Zstandard stays on
+`std.compress.zstd`. Decoding is otherwise allocation-light (one reusable
+decompression window per read).
 
 The TypeScript package runs all of this inside Web Workers, and the decoder is
 stateless per call, so a worker **pool** scales near-linearly across

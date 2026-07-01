@@ -6,13 +6,15 @@
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
-    ".": { "import": "./dist/index.js", "types": "./dist/index.d.ts" },
-    "./geotiff.wasm": "./dist/geotiff.wasm"
+    ".": { "import": "./dist/index.js", "types": "./dist/index.d.ts" }
   },
   "files": ["dist/"],
   "scripts": {
-    "build:wasm": "cd .. && zig build wasm -Doptimize=ReleaseFast && cp zig-out/bin/geotiff.wasm ts/src/geotiff.wasm",
-    "build": "bun run build:wasm && tsc && cp src/geotiff.wasm dist/geotiff.wasm",
+    "build:wasm": "cd .. && zig build wasm -Doptimize=ReleaseFast",
+    "generate:wasm": "node scripts/embed-wasm.mjs",
+    "prebuild": "bun run generate:wasm",
+    "pretest": "bun run generate:wasm",
+    "build": "bun run build:wasm && bun run generate:wasm && tsc",
     "test": "bun test ./tests"
   },
   "keywords": ["geotiff", "tiff", "wasm", "zig"],

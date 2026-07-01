@@ -4,6 +4,7 @@ zig-out/
 
 # Generated WASM copies
 ts/src/geotiff.wasm
+ts/src/wasm-inline.ts
 ts/dist/
 
 # Node/Bun

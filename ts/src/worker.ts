@@ -14,7 +14,7 @@ import { WasmRunner, type RasterResult } from "./runner";
 let runner: WasmRunner | null = null;
 
 type Req =
-  | { type: "init"; id: number; wasm: ArrayBuffer }
+  | { type: "init"; id: number; wasm?: ArrayBuffer }
   | { type: "open"; id: number; bytes: ArrayBuffer }
   | { type: "meta"; id: number; handle: number; index: number }
   | {
@@ -68,6 +68,7 @@ self.onmessage = async (ev: MessageEvent<Req>) => {
   try {
     switch (msg.type) {
       case "init": {
+        // Omit `wasm` to use the WASM embedded in the bundle.
         runner = await WasmRunner.init(msg.wasm);
         post({ id: msg.id, ok: true });
         break;

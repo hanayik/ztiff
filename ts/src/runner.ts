@@ -4,7 +4,12 @@
  * Wraps the `gt_*` exports (see `src/wasm.zig`) with a small, typed surface.
  * WASM linear memory can grow across calls, so every accessor re-derives its
  * views from `memory.buffer` after invoking an export.
+ *
+ * The compiled module is embedded (base64) in `wasm-inline.ts`, so callers can
+ * omit the WASM source entirely and the runner falls back to the bundled bytes.
  */
+
+import { wasmBytes } from "./wasm-inline";
 
 export type DType =
   | "uint8"
@@ -109,26 +114,35 @@ export interface RasterResult {
 export class WasmRunner {
   private constructor(private readonly exports: Exports) {}
 
-  static async init(wasmSource: ArrayBuffer | Uint8Array | WebAssembly.Module): Promise<WasmRunner> {
+  static async init(
+    wasmSource?: ArrayBuffer | Uint8Array | WebAssembly.Module,
+  ): Promise<WasmRunner> {
+    const source = wasmSource ?? wasmBytes();
     let module: WebAssembly.Module;
-    if (wasmSource instanceof WebAssembly.Module) {
-      module = wasmSource;
+    if (source instanceof Uint8Array) {
+      module = await WebAssembly.compile(source as BufferSource);
+    } else if (source instanceof ArrayBuffer) {
+      module = await WebAssembly.compile(source);
     } else {
-      const bytes = wasmSource instanceof Uint8Array ? wasmSource : new Uint8Array(wasmSource);
-      module = await WebAssembly.compile(bytes as BufferSource);
+      module = source; // already a WebAssembly.Module
     }
     const instance = await WebAssembly.instantiate(module, {});
     return new WasmRunner(instance.exports as unknown as Exports);
   }
 
   /** Synchronous instantiation (Node/Bun). Convenient for tests/tooling. */
-  static initSync(wasmSource: ArrayBuffer | Uint8Array | WebAssembly.Module): WasmRunner {
-    const module =
-      wasmSource instanceof WebAssembly.Module
-        ? wasmSource
-        : new WebAssembly.Module(
-            (wasmSource instanceof Uint8Array ? wasmSource : new Uint8Array(wasmSource)) as BufferSource,
-          );
+  static initSync(
+    wasmSource?: ArrayBuffer | Uint8Array | WebAssembly.Module,
+  ): WasmRunner {
+    const source = wasmSource ?? wasmBytes();
+    let module: WebAssembly.Module;
+    if (source instanceof Uint8Array) {
+      module = new WebAssembly.Module(source as BufferSource);
+    } else if (source instanceof ArrayBuffer) {
+      module = new WebAssembly.Module(source);
+    } else {
+      module = source; // already a WebAssembly.Module
+    }
     const instance = new WebAssembly.Instance(module, {});
     return new WasmRunner(instance.exports as unknown as Exports);
   }

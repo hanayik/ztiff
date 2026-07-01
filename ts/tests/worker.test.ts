@@ -16,10 +16,9 @@ import { GeoTIFFWorkerPool } from "../src/workerClient";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIX = join(HERE, "..", "..", "tests", "fixtures");
-const WASM = join(HERE, "..", "src", "geotiff.wasm");
 
-const wasmBytes = readFileSync(WASM);
-const runner = WasmRunner.initSync(wasmBytes);
+// Embedded WASM in both the in-thread runner and the worker pool.
+const runner = WasmRunner.initSync();
 
 // Reference (in-thread) decode for cross-checking the worker output.
 function inThread(name: string) {
@@ -39,7 +38,7 @@ afterAll(() => {
 });
 
 test("worker pool decodes match the in-thread decoder", async () => {
-  pool = await GeoTIFFWorkerPool.create(wasmBytes, { size: 3, workerFactory });
+  pool = await GeoTIFFWorkerPool.create(undefined, { size: 3, workerFactory });
 
   const files = ["stripped.tiff", "lzw.tiff", "deflate.tiff", "rgb.tiff", "zstd.tiff"];
 

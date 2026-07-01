@@ -14,6 +14,16 @@
 
 import { WasmRunner, type RasterResult, type TypedArray } from "./runner";
 
+/**
+ * Lazily-created runner backed by the embedded WASM, shared across all
+ * `fromArrayBuffer` calls that don't pass their own runner.
+ */
+let defaultRunner: Promise<WasmRunner> | null = null;
+function getDefaultRunner(): Promise<WasmRunner> {
+  if (!defaultRunner) defaultRunner = WasmRunner.init();
+  return defaultRunner;
+}
+
 export interface ReadRastersOptions {
   window?: [number, number, number, number];
   samples?: number[];
@@ -109,11 +119,12 @@ export class ZigGeoTIFF {
 
   static async fromArrayBuffer(
     buffer: ArrayBuffer | Uint8Array,
-    runner: WasmRunner,
+    runner?: WasmRunner,
   ): Promise<ZigGeoTIFF> {
+    const rt = runner ?? (await getDefaultRunner());
     const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-    const handle = runner.open(bytes);
-    return new ZigGeoTIFF(runner, handle);
+    const handle = rt.open(bytes);
+    return new ZigGeoTIFF(rt, handle);
   }
 
   async getImageCount(): Promise<number> {
@@ -130,10 +141,13 @@ export class ZigGeoTIFF {
   }
 }
 
-/** Convenience: mirror geotiff.js `fromArrayBuffer`. */
+/**
+ * Convenience: mirror geotiff.js `fromArrayBuffer`. The `runner` is optional —
+ * when omitted, a shared runner backed by the embedded WASM is used.
+ */
 export async function fromArrayBuffer(
   buffer: ArrayBuffer | Uint8Array,
-  runner: WasmRunner,
+  runner?: WasmRunner,
 ): Promise<ZigGeoTIFF> {
   return ZigGeoTIFF.fromArrayBuffer(buffer, runner);
 }

@@ -3,7 +3,7 @@ import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 
 // Alias @hanayik/zig-geotiff to the local TS source so the demo always uses the
-// freshly-built WASM sitting in ../ts/src/geotiff.wasm.
+// freshly-built WASM embedded in ../ts/src/wasm-inline.ts.
 const zigSrc = fileURLToPath(new URL("../ts/src/index.ts", import.meta.url));
 
 export default defineConfig({

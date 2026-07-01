@@ -25,10 +25,9 @@ import { fromArrayBuffer as zigFromArrayBuffer } from "../src/core";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIX = join(HERE, "..", "..", "tests", "fixtures");
-const WASM = join(HERE, "..", "src", "geotiff.wasm");
 
-// Sync instantiation so we can probe files at collection time.
-const runner: WasmRunner = WasmRunner.initSync(readFileSync(WASM));
+// Sync instantiation (embedded WASM) so we can probe files at collection time.
+const runner: WasmRunner = WasmRunner.initSync();
 
 // Compression ids outside the pure-Zig core (need large external codecs).
 const OUR_UNSUPPORTED = new Set([6, 34887, 50001]); // old-JPEG, LERC, WebP
