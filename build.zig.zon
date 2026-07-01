@@ -1,0 +1,13 @@
+.{
+    .name = .zig_geotiff,
+    .version = "0.1.0",
+    .fingerprint = 0xd79b5a100423747a,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

@@ -1,0 +1,17 @@
+# Zig
+.zig-cache/
+zig-out/
+
+# Generated WASM copies
+ts/src/geotiff.wasm
+ts/dist/
+
+# Node/Bun
+ts/node_modules/
+
+# Test fixtures (regenerate via tests/scripts/setup_data.sh)
+tests/fixtures/
+
+# pixi throwaway env
+tests/scripts/.pixi/
+tests/scripts/pixi.lock

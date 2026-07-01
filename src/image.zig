@@ -1,0 +1,648 @@
+//! GeoTIFF sub-file image: raster reading over strips/tiles.
+//!
+//! Port of `geotiffimage.js` (the reading path). The whole TIFF is resident in
+//! memory, so tile/strip byte ranges are plain slices. Decoding flows:
+//!   fetch block bytes -> decompress -> reverse predictor -> normalize ->
+//!   scatter samples into the output raster(s).
+//!
+//! Output buffers are `TypedArray`s sized per sample format/bit-depth, exactly
+//! as geotiff.js allocates them. Sample values are carried as f64 internally
+//! (lossless for <=32-bit integers and all supported floats), matching JS where
+//! every numeric value is a double.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const globals = @import("globals.zig");
+const Reader = @import("reader.zig").Reader;
+const ifd_mod = @import("ifd.zig");
+const Ifd = ifd_mod.Ifd;
+const Value = ifd_mod.Value;
+const compression = @import("compression.zig");
+const predictor = @import("predictor.zig");
+const ta = @import("typedarray.zig");
+const TypedArray = ta.TypedArray;
+
+const T = struct {
+    // Tag ids used frequently.
+    const ImageWidth = 256;
+    const ImageLength = 257;
+    const BitsPerSample = 258;
+    const Compression = 259;
+    const Photometric = 262;
+    const StripOffsets = 273;
+    const SamplesPerPixel = 277;
+    const RowsPerStrip = 278;
+    const StripByteCounts = 279;
+    const PlanarConfiguration = 284;
+    const Predictor = 317;
+    const ColorMap = 320;
+    const TileWidth = 322;
+    const TileLength = 323;
+    const TileOffsets = 324;
+    const TileByteCounts = 325;
+    const ExtraSamples = 338;
+    const SampleFormat = 339;
+    const GdalNoData = 42113;
+};
+
+pub const Raster = struct {
+    width: usize,
+    height: usize,
+    samples: usize,
+    interleaved: bool,
+    /// When `interleaved`, holds a single array; otherwise one per sample.
+    data: []TypedArray,
+};
+
+pub const ReadOptions = struct {
+    /// [x0, y0, x1, y1] pixel window; whole image if null.
+    window: ?[4]i64 = null,
+    /// Sample indices to read; all samples if null.
+    samples: ?[]const usize = null,
+    interleave: bool = false,
+    fill_value: ?f64 = null,
+};
+
+pub const Image = struct {
+    reader: Reader,
+    ifd: *const Ifd,
+    allocator: Allocator,
+
+    pub fn init(allocator: Allocator, reader: Reader, ifd: *const Ifd) Image {
+        return .{ .reader = reader, .ifd = ifd, .allocator = allocator };
+    }
+
+    // --- Geometry & metadata accessors --------------------------------------
+
+    pub fn width(self: Image) usize {
+        const v = self.ifd.get(T.ImageWidth) orelse return 0;
+        return @intCast(v.int());
+    }
+
+    pub fn height(self: Image) usize {
+        const v = self.ifd.get(T.ImageLength) orelse return 0;
+        return @intCast(v.int());
+    }
+
+    pub fn samplesPerPixel(self: Image) usize {
+        const v = self.ifd.get(T.SamplesPerPixel) orelse return 1;
+        return @intCast(v.int());
+    }
+
+    pub fn isTiled(self: Image) bool {
+        return !self.ifd.has(T.StripOffsets);
+    }
+
+    pub fn planarConfiguration(self: Image) u32 {
+        const v = self.ifd.get(T.PlanarConfiguration) orelse return 1;
+        return @intCast(v.int());
+    }
+
+    pub fn compressionId(self: Image) u32 {
+        const v = self.ifd.get(T.Compression) orelse return 1;
+        return @intCast(v.int());
+    }
+
+    pub fn predictorId(self: Image) u32 {
+        const v = self.ifd.get(T.Predictor) orelse return 1;
+        return @intCast(v.int());
+    }
+
+    pub fn photometric(self: Image) ?u16 {
+        const v = self.ifd.get(T.Photometric) orelse return null;
+        return @intCast(v.int());
+    }
+
+    /// Bits per sample for sample `i` (default 8 when absent).
+    pub fn bitsPerSample(self: Image, i: usize) u32 {
+        const v = self.ifd.get(T.BitsPerSample) orelse return 0;
+        if (i >= v.len()) return 0;
+        return @intCast(v.intAt(i));
+    }
+
+    pub fn sampleFormat(self: Image, i: usize) u16 {
+        const v = self.ifd.get(T.SampleFormat) orelse return 1;
+        if (i >= v.len()) return 1;
+        return @intCast(v.intAt(i));
+    }
+
+    pub fn sampleByteSize(self: Image, i: usize) usize {
+        const bits = self.bitsPerSample(i);
+        return (bits + 7) / 8;
+    }
+
+    pub fn bytesPerPixel(self: Image) usize {
+        var bytes: usize = 0;
+        const v = self.ifd.get(T.BitsPerSample) orelse return 0;
+        for (0..v.len()) |i| bytes += self.sampleByteSize(i);
+        return bytes;
+    }
+
+    pub fn tileWidth(self: Image) usize {
+        if (self.isTiled()) {
+            const v = self.ifd.get(T.TileWidth) orelse return 0;
+            return @intCast(v.int());
+        }
+        return self.width();
+    }
+
+    /// Nominal tile/strip height (TileLength or RowsPerStrip, clamped to image).
+    pub fn tileHeight(self: Image) usize {
+        if (self.isTiled()) {
+            const v = self.ifd.get(T.TileLength) orelse return 0;
+            return @intCast(v.int());
+        }
+        if (self.ifd.get(T.RowsPerStrip)) |v| {
+            const rps: usize = @intCast(v.int());
+            return @min(rps, self.height());
+        }
+        return self.height();
+    }
+
+    /// The decoder's notion of block height (uncapped RowsPerStrip), used for
+    /// predictor application — matches `defaultDecoderParameterFn`.
+    fn decoderTileHeight(self: Image) usize {
+        if (self.isTiled()) {
+            const v = self.ifd.get(T.TileLength) orelse return 0;
+            return @intCast(v.int());
+        }
+        if (self.ifd.get(T.RowsPerStrip)) |v| return @intCast(v.int());
+        return self.height();
+    }
+
+    /// Actual pixel rows in block row `y` (truncated final strip/tile).
+    pub fn blockHeight(self: Image, y: usize) usize {
+        const th = self.tileHeight();
+        if (self.isTiled() or (y + 1) * th <= self.height()) {
+            return th;
+        }
+        return self.height() - (y * th);
+    }
+
+    pub fn gdalNoData(self: Image) ?f64 {
+        const v = self.ifd.get(T.GdalNoData) orelse return null;
+        const s = switch (v) {
+            .ascii => |a| a,
+            else => return null,
+        };
+        // Drop trailing NUL(s) and parse.
+        var end = s.len;
+        while (end > 0 and (s[end - 1] == 0 or s[end - 1] == '\n')) end -= 1;
+        return std.fmt.parseFloat(f64, s[0..end]) catch null;
+    }
+
+    // --- Tile / strip retrieval ---------------------------------------------
+
+    /// Decode one tile or strip into a freshly allocated byte buffer (already
+    /// normalized & predictor-reversed).
+    fn getTileOrStrip(self: Image, alloc: Allocator, x: usize, y: usize, sample: usize, scratch: []u8) ![]u8 {
+        const num_tiles_per_row = std.math.divCeil(usize, self.width(), self.tileWidth()) catch 0;
+        const num_tiles_per_col = std.math.divCeil(usize, self.height(), self.tileHeight()) catch 0;
+
+        const planar = self.planarConfiguration();
+        const index = if (planar == 1)
+            y * num_tiles_per_row + x
+        else
+            sample * num_tiles_per_row * num_tiles_per_col + y * num_tiles_per_row + x;
+
+        var offset: u64 = undefined;
+        var byte_count: u64 = undefined;
+        if (self.isTiled()) {
+            offset = @intCast(self.indexedValue(T.TileOffsets, index));
+            byte_count = @intCast(self.indexedValue(T.TileByteCounts, index));
+        } else {
+            offset = @intCast(self.indexedValue(T.StripOffsets, index));
+            byte_count = @intCast(self.indexedValue(T.StripByteCounts, index));
+        }
+
+        if (byte_count == 0) {
+            const n_pixels = self.blockHeight(y) * self.tileWidth();
+            const bpp = if (planar == 2) self.sampleByteSize(sample) else self.bytesPerPixel();
+            const buf = try alloc.alloc(u8, n_pixels * bpp);
+            const nodata = self.gdalNoData() orelse 0;
+            const fmt = self.sampleFormat(sample);
+            const bits = self.bitsPerSample(sample);
+            const view = try ta.alloc(alloc, fmt, bits, buf.len / @max(1, self.sampleByteSize(sample)));
+            view.fill(nodata);
+            @memcpy(buf, view.bytes()[0..buf.len]);
+            return buf;
+        }
+
+        const slice = self.reader.bytes[@intCast(offset) .. @intCast(offset + byte_count)];
+
+        // decompress, hinting the exact decoded size and reusing `scratch` as
+        // the streaming window (avoids a per-strip window allocation).
+        const bpp_dec = if (planar == 2) self.sampleByteSize(sample) else self.bytesPerPixel();
+        const expected = self.blockHeight(y) * self.tileWidth() * bpp_dec;
+        var data = try compression.decode(alloc, self.compressionId(), slice, scratch, expected);
+
+        // reverse predictor
+        const pred = self.predictorId();
+        if (pred != 1) {
+            const spp = self.samplesPerPixel();
+            var bits_list = try alloc.alloc(u32, if (planar == 2) 1 else spp);
+            defer alloc.free(bits_list);
+            if (planar == 2) {
+                bits_list[0] = self.bitsPerSample(sample);
+            } else {
+                for (0..spp) |i| bits_list[i] = self.bitsPerSample(i);
+            }
+            try predictor.applyPredictor(
+                alloc,
+                data,
+                pred,
+                self.tileWidth(),
+                self.decoderTileHeight(),
+                bits_list,
+                planar,
+                self.reader.little_endian,
+            );
+        }
+
+        // normalization for sub-byte / non-standard sample widths
+        const fmt = self.sampleFormat(0);
+        const bits = self.bitsPerSample(0);
+        if (needsNormalization(fmt, bits)) {
+            const normalized = try normalizeArray(
+                alloc,
+                data,
+                fmt,
+                planar,
+                self.samplesPerPixel(),
+                bits,
+                self.tileWidth(),
+                self.blockHeight(y),
+                self.reader.little_endian,
+            );
+            alloc.free(data);
+            data = normalized;
+        }
+
+        return data;
+    }
+
+    /// Read element `index` of an array-typed tag as i64.
+    fn indexedValue(self: Image, tag: u16, index: usize) i64 {
+        const v = self.ifd.get(tag) orelse return 0;
+        if (index >= v.len()) return 0;
+        return v.intAt(index);
+    }
+
+    // --- Public raster reading ----------------------------------------------
+
+    pub fn readRasters(self: Image, alloc: Allocator, options: ReadOptions) !Raster {
+        const iw: i64 = @intCast(self.width());
+        const ih: i64 = @intCast(self.height());
+        const win = options.window orelse [4]i64{ 0, 0, iw, ih };
+        if (win[0] > win[2] or win[1] > win[3]) return error.InvalidSubset;
+
+        const win_w: usize = @intCast(win[2] - win[0]);
+        const win_h: usize = @intCast(win[3] - win[1]);
+        const num_pixels = win_w * win_h;
+        const spp = self.samplesPerPixel();
+
+        // Resolve sample selection.
+        var samples_buf: []usize = undefined;
+        var owned_samples = false;
+        if (options.samples) |s| {
+            for (s) |si| if (si >= spp) return error.InvalidSampleIndex;
+            samples_buf = try alloc.dupe(usize, s);
+            owned_samples = true;
+        } else {
+            samples_buf = try alloc.alloc(usize, spp);
+            owned_samples = true;
+            for (0..spp) |i| samples_buf[i] = i;
+        }
+        defer if (owned_samples) alloc.free(samples_buf);
+        const samples = samples_buf;
+
+        // Allocate output arrays.
+        var arrays: []TypedArray = undefined;
+        if (options.interleave) {
+            // Use the max format/bits across all samples.
+            var max_format: u16 = 1;
+            var max_bits: u32 = 8;
+            if (self.ifd.get(T.SampleFormat)) |v| {
+                max_format = 1;
+                for (0..v.len()) |i| max_format = @max(max_format, @as(u16, @intCast(v.intAt(i))));
+            }
+            if (self.ifd.get(T.BitsPerSample)) |v| {
+                max_bits = 0;
+                for (0..v.len()) |i| max_bits = @max(max_bits, @as(u32, @intCast(v.intAt(i))));
+            }
+            arrays = try alloc.alloc(TypedArray, 1);
+            arrays[0] = try ta.alloc(alloc, max_format, max_bits, num_pixels * samples.len);
+            if (options.fill_value) |fv| arrays[0].fill(fv);
+        } else {
+            arrays = try alloc.alloc(TypedArray, samples.len);
+            for (samples, 0..) |s, i| {
+                arrays[i] = try ta.alloc(alloc, self.sampleFormat(s), self.bitsPerSample(s), num_pixels);
+                if (options.fill_value) |fv| arrays[i].fill(fv);
+            }
+        }
+
+        // Reusable decompression window, allocated once per read and shared by
+        // every tile/strip (matters most for Zstd's multi-MB window).
+        const ssz = compression.scratchSize(self.compressionId());
+        const scratch: []u8 = if (ssz > 0) try alloc.alloc(u8, ssz) else &.{};
+        defer if (ssz > 0) alloc.free(scratch);
+
+        try self.readInto(alloc, win, samples, arrays, options.interleave, scratch);
+
+        return .{
+            .width = win_w,
+            .height = win_h,
+            .samples = samples.len,
+            .interleaved = options.interleave,
+            .data = arrays,
+        };
+    }
+
+    fn readInto(
+        self: Image,
+        alloc: Allocator,
+        window: [4]i64,
+        samples: []const usize,
+        arrays: []TypedArray,
+        interleave: bool,
+        scratch: []u8,
+    ) !void {
+        const tw = self.tileWidth();
+        const th = self.tileHeight();
+        const iw = self.width();
+        const ih = self.height();
+        const planar = self.planarConfiguration();
+
+        const min_x_tile: usize = @intCast(@max(@divFloor(window[0], @as(i64, @intCast(tw))), 0));
+        const max_x_tile: usize = @intCast(@min(
+            std.math.divCeil(i64, window[2], @as(i64, @intCast(tw))) catch 0,
+            @as(i64, @intCast(std.math.divCeil(usize, iw, tw) catch 0)),
+        ));
+        const min_y_tile: usize = @intCast(@max(@divFloor(window[1], @as(i64, @intCast(th))), 0));
+        const max_y_tile: usize = @intCast(@min(
+            std.math.divCeil(i64, window[3], @as(i64, @intCast(th))) catch 0,
+            @as(i64, @intCast(std.math.divCeil(usize, ih, th) catch 0)),
+        ));
+        const window_width: usize = @intCast(window[2] - window[0]);
+
+        // Per-sample source offsets (planar config 1) and readers.
+        const src_sample_offsets = try alloc.alloc(usize, samples.len);
+        defer alloc.free(src_sample_offsets);
+        for (samples, 0..) |s, i| {
+            if (planar == 1) {
+                var bitsum: u32 = 0;
+                for (0..s) |k| bitsum += self.bitsPerSample(k);
+                src_sample_offsets[i] = bitsum / 8;
+            } else {
+                src_sample_offsets[i] = 0;
+            }
+        }
+
+        var y_tile = min_y_tile;
+        while (y_tile < max_y_tile) : (y_tile += 1) {
+            var x_tile = min_x_tile;
+            while (x_tile < max_x_tile) : (x_tile += 1) {
+                if (planar == 1) {
+                    // One tile/strip backs every sample: decode it once.
+                    const tile = try self.getTileOrStrip(alloc, x_tile, y_tile, 0, scratch);
+                    defer alloc.free(tile);
+                    for (samples, 0..) |sample, si| {
+                        self.scatterSample(
+                            tile,
+                            sample,
+                            si,
+                            self.bytesPerPixel(),
+                            src_sample_offsets[si],
+                            x_tile,
+                            y_tile,
+                            window,
+                            window_width,
+                            samples.len,
+                            arrays,
+                            interleave,
+                        );
+                    }
+                } else {
+                    // planar == 2: each sample lives in its own plane/tile.
+                    for (samples, 0..) |sample, si| {
+                        const tile = try self.getTileOrStrip(alloc, x_tile, y_tile, sample, scratch);
+                        defer alloc.free(tile);
+                        self.scatterSample(
+                            tile,
+                            sample,
+                            si,
+                            self.sampleByteSize(sample),
+                            0,
+                            x_tile,
+                            y_tile,
+                            window,
+                            window_width,
+                            samples.len,
+                            arrays,
+                            interleave,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scatter one sample from a decoded tile/strip buffer into the output
+    /// raster(s). Pure aside from the writes into `arrays`.
+    fn scatterSample(
+        self: Image,
+        tile: []const u8,
+        sample: usize,
+        si: usize,
+        bpp: usize,
+        src_sample_offset: usize,
+        x_tile: usize,
+        y_tile: usize,
+        window: [4]i64,
+        window_width: usize,
+        nsamples: usize,
+        arrays: []TypedArray,
+        interleave: bool,
+    ) void {
+        const tw = self.tileWidth();
+        const th = self.tileHeight();
+        const iw = self.width();
+        const ih = self.height();
+        const little = self.reader.little_endian;
+
+        const block_h = self.blockHeight(y_tile);
+        const first_line = y_tile * th;
+        const first_col = x_tile * tw;
+        const last_line = first_line + block_h;
+        const last_col = (x_tile + 1) * tw;
+
+        const ymax = minOf3i(
+            @as(i64, @intCast(block_h)),
+            @as(i64, @intCast(block_h)) - (@as(i64, @intCast(last_line)) - window[3]),
+            @as(i64, @intCast(ih)) - @as(i64, @intCast(first_line)),
+        );
+        const xmax = minOf3i(
+            @as(i64, @intCast(tw)),
+            @as(i64, @intCast(tw)) - (@as(i64, @intCast(last_col)) - window[2]),
+            @as(i64, @intCast(iw)) - @as(i64, @intCast(first_col)),
+        );
+
+        const fmt = self.sampleFormat(sample);
+        const bits = self.bitsPerSample(sample);
+
+        var y: i64 = @max(0, window[1] - @as(i64, @intCast(first_line)));
+        while (y < ymax) : (y += 1) {
+            var x: i64 = @max(0, window[0] - @as(i64, @intCast(first_col)));
+            while (x < xmax) : (x += 1) {
+                const yu: usize = @intCast(y);
+                const xu: usize = @intCast(x);
+                const pixel_offset = (yu * tw + xu) * bpp;
+                const value = readSampleValue(
+                    tile,
+                    pixel_offset + src_sample_offset,
+                    fmt,
+                    bits,
+                    little,
+                );
+                const out_row: usize = @intCast(y + @as(i64, @intCast(first_line)) - window[1]);
+                const out_col: usize = @intCast(x + @as(i64, @intCast(first_col)) - window[0]);
+                if (interleave) {
+                    const wc = (out_row * window_width + out_col) * nsamples + si;
+                    arrays[0].set(wc, value);
+                } else {
+                    const wc = out_row * window_width + out_col;
+                    arrays[si].set(wc, value);
+                }
+            }
+        }
+    }
+};
+
+fn minOf3i(a: i64, b: i64, c: i64) i64 {
+    return @min(a, @min(b, c));
+}
+
+/// Read a single sample value as f64 from `buffer` at `byte_offset`.
+fn readSampleValue(buffer: []const u8, byte_offset: usize, format: u16, bits: u32, little: bool) f64 {
+    const endian: std.builtin.Endian = if (little) .little else .big;
+    switch (format) {
+        1 => {
+            if (bits <= 8) return @floatFromInt(buffer[byte_offset]);
+            if (bits <= 16) return @floatFromInt(std.mem.readInt(u16, buffer[byte_offset..][0..2], endian));
+            if (bits <= 32) return @floatFromInt(std.mem.readInt(u32, buffer[byte_offset..][0..4], endian));
+        },
+        2 => {
+            if (bits <= 8) return @floatFromInt(@as(i8, @bitCast(buffer[byte_offset])));
+            if (bits <= 16) return @floatFromInt(std.mem.readInt(i16, buffer[byte_offset..][0..2], endian));
+            if (bits <= 32) return @floatFromInt(std.mem.readInt(i32, buffer[byte_offset..][0..4], endian));
+        },
+        3 => {
+            switch (bits) {
+                16 => return halfToFloat(std.mem.readInt(u16, buffer[byte_offset..][0..2], endian)),
+                32 => return @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, buffer[byte_offset..][0..4], endian)))),
+                64 => return @bitCast(std.mem.readInt(u64, buffer[byte_offset..][0..8], endian)),
+                else => {},
+            }
+        },
+        else => {},
+    }
+    return 0;
+}
+
+/// IEEE-754 half-precision to f64.
+fn halfToFloat(h: u16) f64 {
+    const f: f16 = @bitCast(h);
+    return @floatCast(f);
+}
+
+/// Mirror of `needsNormalization` in geotiffimage.js.
+fn needsNormalization(format: u16, bits: u32) bool {
+    if ((format == 1 or format == 2) and bits <= 32 and bits % 8 == 0) return false;
+    if (format == 3 and (bits == 16 or bits == 32 or bits == 64)) return false;
+    return true;
+}
+
+/// Mirror of `normalizeArray` (unsigned-integer path). Expands sub-byte / odd
+/// bit-depth samples into full-width elements. Format 3 normalization is a
+/// no-op in geotiff.js (float16 handled at read time), so we only handle
+/// format 1; for other cases we return a copy unchanged.
+fn normalizeArray(
+    alloc: Allocator,
+    in_buffer: []const u8,
+    format: u16,
+    planar_configuration: u32,
+    samples_per_pixel: usize,
+    bits_per_sample: u32,
+    tile_width: usize,
+    tile_height: usize,
+    little: bool,
+) ![]u8 {
+    if (format != 1) return alloc.dupe(u8, in_buffer);
+
+    const out_count = if (planar_configuration == 2)
+        tile_height * tile_width
+    else
+        tile_height * tile_width * samples_per_pixel;
+    const samples_to_transfer: usize = if (planar_configuration == 2) 1 else samples_per_pixel;
+
+    const out = try ta.alloc(alloc, format, bits_per_sample, out_count);
+
+    const bit_mask: u32 = if (bits_per_sample >= 32)
+        0xFFFF_FFFF
+    else
+        (@as(u32, 1) << @intCast(bits_per_sample)) - 1;
+
+    const pixel_bit_skip: usize = if (planar_configuration == 1)
+        samples_per_pixel * bits_per_sample
+    else
+        bits_per_sample;
+
+    var bits_per_line = tile_width * pixel_bit_skip;
+    if ((bits_per_line & 7) != 0) {
+        bits_per_line = (bits_per_line + 7) & ~@as(usize, 7);
+    }
+
+    for (0..tile_height) |y| {
+        const line_bit_offset = y * bits_per_line;
+        for (0..tile_width) |x| {
+            const pixel_bit_offset = line_bit_offset + x * samples_to_transfer * bits_per_sample;
+            for (0..samples_to_transfer) |i| {
+                const bit_offset = pixel_bit_offset + i * bits_per_sample;
+                const out_index = ((y * tile_width + x) * samples_to_transfer) + i;
+                const byte_offset = bit_offset / 8;
+                const inner_bit_offset: u32 = @intCast(bit_offset % 8);
+
+                var v: u32 = 0;
+                if (inner_bit_offset + bits_per_sample <= 8) {
+                    v = (@as(u32, in_buffer[byte_offset]) >> @intCast(8 - bits_per_sample - inner_bit_offset)) & bit_mask;
+                } else if (inner_bit_offset + bits_per_sample <= 16) {
+                    const raw = readU16(in_buffer, byte_offset, little);
+                    v = (@as(u32, raw) >> @intCast(16 - bits_per_sample - inner_bit_offset)) & bit_mask;
+                } else if (inner_bit_offset + bits_per_sample <= 24) {
+                    const raw = (@as(u32, readU16(in_buffer, byte_offset, little)) << 8) | @as(u32, in_buffer[byte_offset + 2]);
+                    v = (raw >> @intCast(24 - bits_per_sample - inner_bit_offset)) & bit_mask;
+                } else {
+                    const raw = readU32(in_buffer, byte_offset, little);
+                    v = (raw >> @intCast(32 - bits_per_sample - inner_bit_offset)) & bit_mask;
+                }
+                out.set(out_index, @floatFromInt(v));
+            }
+        }
+    }
+
+    // Return owned bytes copy (out lives in arena; we want a plain []u8).
+    return alloc.dupe(u8, out.bytes());
+}
+
+fn readU16(buf: []const u8, off: usize, little: bool) u16 {
+    // geotiff.js normalizeArray uses DataView.getUint16 with default (big-endian)!
+    // The original code calls view.getUint16(byteOffset) without endianness,
+    // which defaults to big-endian. Match that exactly.
+    _ = little;
+    return std.mem.readInt(u16, buf[off..][0..2], .big);
+}
+
+fn readU32(buf: []const u8, off: usize, little: bool) u32 {
+    _ = little;
+    return std.mem.readInt(u32, buf[off..][0..4], .big);
+}

@@ -1,0 +1,26 @@
+{
+  "name": "@hanayik/zig-geotiff",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": { "import": "./dist/index.js", "types": "./dist/index.d.ts" },
+    "./geotiff.wasm": "./dist/geotiff.wasm"
+  },
+  "files": ["dist/"],
+  "scripts": {
+    "build:wasm": "cd .. && zig build wasm -Doptimize=ReleaseFast && cp zig-out/bin/geotiff.wasm ts/src/geotiff.wasm",
+    "build": "bun run build:wasm && tsc && cp src/geotiff.wasm dist/geotiff.wasm",
+    "test": "bun test ./tests"
+  },
+  "keywords": ["geotiff", "tiff", "wasm", "zig"],
+  "license": "MIT",
+  "description": "Pure-Zig WebAssembly port of geotiff.js",
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.7.2",
+    "geotiff": "^2.1.3"
+  }
+}

@@ -1,0 +1,11 @@
+[workspace]
+name = "zig-geotiff-fixtures"
+version = "0.1.0"
+description = "Throwaway env providing GDAL + ImageMagick to regenerate the geotiff.js test data"
+channels = ["conda-forge"]
+platforms = ["osx-arm64"]
+
+[dependencies]
+gdal = "*"
+imagemagick = "*"
+libgdal-jp2openjpeg = "*"
