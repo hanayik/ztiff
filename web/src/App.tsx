@@ -1,0 +1,265 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createEngines, type Engine, type EngineMode, type LevelInfo } from "./engines";
+import { runBenchmark, type BenchResult } from "./bench";
+
+const TIF_URL = "/pyramid.tif";
+const HW = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+
+interface EngineState {
+  engine: Engine;
+  levels: LevelInfo[];
+}
+
+export function App() {
+  const [status, setStatus] = useState("Idle — pick a mode, then click “Load file”.");
+  const [bytes, setBytes] = useState<ArrayBuffer | null>(null);
+  const [fileSize, setFileSize] = useState(0);
+  const [gtjs, setGtjs] = useState<EngineState | null>(null);
+  const [zig, setZig] = useState<EngineState | null>(null);
+  const [level, setLevel] = useState(0);
+  const [tileSize, setTileSize] = useState(256);
+  const [mode, setMode] = useState<EngineMode>("main");
+  const [poolSize, setPoolSize] = useState(HW);
+  const [running, setRunning] = useState(false);
+  const [results, setResults] = useState<BenchResult[]>([]);
+  const [progress, setProgress] = useState<{ js: string; zig: string }>({ js: "", zig: "" });
+
+  const jsCanvas = useRef<HTMLCanvasElement>(null);
+  const zigCanvas = useRef<HTMLCanvasElement>(null);
+
+  // Concurrency: pool size in worker mode, 1 on the main thread.
+  const concurrency = mode === "pool" ? poolSize : 1;
+
+  const closeEngines = useCallback(() => {
+    gtjs?.engine.close();
+    zig?.engine.close();
+    setGtjs(null);
+    setZig(null);
+  }, [gtjs, zig]);
+
+  const loadFile = useCallback(async () => {
+    // Re-open engines for the current mode (closes any previous ones).
+    gtjs?.engine.close();
+    zig?.engine.close();
+
+    let buf = bytes;
+    if (!buf) {
+      setStatus("Fetching pyramid.tif …");
+      const resp = await fetch(TIF_URL);
+      buf = await resp.arrayBuffer();
+      setBytes(buf);
+      setFileSize(buf.byteLength);
+    }
+
+    setStatus(`Parsing headers (${mode === "pool" ? `worker pool ×${poolSize}` : "main thread"}) …`);
+    const [g, z] = createEngines(mode, poolSize);
+    const [gl, zl] = await Promise.all([g.open(buf), z.open(buf)]);
+    setGtjs({ engine: g, levels: gl });
+    setZig({ engine: z, levels: zl });
+    setResults([]);
+    setStatus(`Ready. ${gl.length} pyramid levels parsed by both engines.`);
+  }, [bytes, mode, poolSize, gtjs, zig]);
+
+  const run = useCallback(async () => {
+    if (!gtjs || !zig) return;
+    setRunning(true);
+    setResults([]);
+    setProgress({ js: "", zig: "" });
+
+    const modeLabel = mode === "pool" ? `pool ×${poolSize}` : "main thread";
+
+    // geotiff.js first, then zig-geotiff — never overlapping, for a fair
+    // wall-clock comparison of each engine's throughput.
+    setStatus(`Running geotiff.js (${modeLabel}) on level ${level} …`);
+    const jsRes = await runBenchmark(gtjs.engine, gtjs.levels[level], jsCanvas.current!, {
+      level,
+      tileSize,
+      mode: modeLabel,
+      concurrency,
+      onProgress: (d, t) => setProgress((p) => ({ ...p, js: `${d}/${t} tiles` })),
+    });
+
+    setStatus(`Running zig-geotiff (${modeLabel}) on level ${level} …`);
+    const zigRes = await runBenchmark(zig.engine, zig.levels[level], zigCanvas.current!, {
+      level,
+      tileSize,
+      mode: modeLabel,
+      concurrency,
+      onProgress: (d, t) => setProgress((p) => ({ ...p, zig: `${d}/${t} tiles` })),
+    });
+
+    setResults([jsRes, zigRes]);
+    setStatus(
+      `Done. Level ${level} decoded as ${jsRes.tiles} × ${tileSize}px tiles (${modeLabel}) by both engines.`,
+    );
+    setRunning(false);
+  }, [gtjs, zig, level, tileSize, mode, poolSize, concurrency]);
+
+  useEffect(() => {
+    return () => {
+      gtjs?.engine.close();
+      zig?.engine.close();
+    };
+  }, [gtjs, zig]);
+
+  const levels = gtjs?.levels ?? [];
+  const speedup =
+    results.length === 2 && results[1].decodeMs > 0
+      ? results[0].decodeMs / results[1].decodeMs
+      : null;
+
+  return (
+    <div className="app">
+      <header>
+        <h1>geotiff.js vs zig-geotiff (WASM)</h1>
+        <p className="sub">
+          Client-side pyramidal TIFF tile-decode benchmark — fetch, parse, and
+          visualise a histopathology ROI pyramid. Main thread or Web Worker pool.
+        </p>
+      </header>
+
+      <section className="controls">
+        <label>
+          Mode
+          <select
+            value={mode}
+            disabled={running}
+            onChange={(e) => {
+              setMode(e.target.value as EngineMode);
+              closeEngines();
+              setResults([]);
+              setStatus("Mode changed — click “Load file” to (re)parse in this mode.");
+            }}
+          >
+            <option value="main">Main thread</option>
+            <option value="pool">Worker pool</option>
+          </select>
+        </label>
+
+        {mode === "pool" && (
+          <label>
+            Pool size
+            <select
+              value={poolSize}
+              disabled={running}
+              onChange={(e) => {
+                setPoolSize(Number(e.target.value));
+                closeEngines();
+              }}
+            >
+              {[1, 2, 4, 6, 8, 12, 16].map((n) => (
+                <option key={n} value={n}>
+                  {n} worker{n > 1 ? "s" : ""}
+                  {n === HW ? " (HW)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        <button onClick={loadFile} disabled={running}>
+          {gtjs ? "Reload / re-parse" : "Load file"}
+        </button>
+
+        <label>
+          Pyramid level
+          <select
+            value={level}
+            disabled={!levels.length || running}
+            onChange={(e) => setLevel(Number(e.target.value))}
+          >
+            {levels.map((l) => (
+              <option key={l.index} value={l.index}>
+                {l.index}: {l.width}×{l.height} ({((l.width * l.height) / 1e6).toFixed(1)} MP)
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label>
+          Tile size
+          <select
+            value={tileSize}
+            disabled={running}
+            onChange={(e) => setTileSize(Number(e.target.value))}
+          >
+            {[128, 256, 512, 1024].map((t) => (
+              <option key={t} value={t}>
+                {t}px
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <button onClick={run} disabled={!gtjs || !zig || running}>
+          {running ? "Running…" : "Run benchmark"}
+        </button>
+      </section>
+
+      <p className="status">
+        {status}
+        {fileSize > 0 && ` · file ${(fileSize / 1e6).toFixed(1)} MB`}
+        {mode === "pool" && ` · concurrency ${concurrency}`}
+      </p>
+
+      {results.length === 2 && (
+        <section className="results">
+          <table>
+            <thead>
+              <tr>
+                <th>Engine</th>
+                <th>Mode</th>
+                <th>Tiles</th>
+                <th>Decode</th>
+                <th>Draw</th>
+                <th>Tiles/s</th>
+                <th>MP/s (decode)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {results.map((r) => (
+                <tr key={r.engine}>
+                  <td>{r.engine}</td>
+                  <td>{r.mode}</td>
+                  <td>{r.tiles}</td>
+                  <td>{r.decodeMs.toFixed(0)} ms</td>
+                  <td>{r.drawMs.toFixed(0)} ms</td>
+                  <td>{r.tilesPerSec.toFixed(1)}</td>
+                  <td>{r.mpixPerSec.toFixed(1)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {speedup && (
+            <p className="speedup">
+              zig-geotiff is{" "}
+              <strong>
+                {speedup >= 1 ? `${speedup.toFixed(2)}× faster` : `${(1 / speedup).toFixed(2)}× slower`}
+              </strong>{" "}
+              than geotiff.js at pure decode on this level.
+            </p>
+          )}
+        </section>
+      )}
+
+      <section className="viewports">
+        <figure>
+          <figcaption>
+            geotiff.js <span className="prog">{progress.js}</span>
+          </figcaption>
+          <div className="canvas-wrap">
+            <canvas ref={jsCanvas} />
+          </div>
+        </figure>
+        <figure>
+          <figcaption>
+            zig-geotiff (WASM) <span className="prog">{progress.zig}</span>
+          </figcaption>
+          <div className="canvas-wrap">
+            <canvas ref={zigCanvas} />
+          </div>
+        </figure>
+      </section>
+    </div>
+  );
+}

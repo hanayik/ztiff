@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Vite cache
+.vite/
+
+# Large static asset (copied from seed-data; regenerate as needed)
+public/pyramid.tif
+
+# Logs
+*.log
