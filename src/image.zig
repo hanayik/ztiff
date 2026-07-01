@@ -11,6 +11,7 @@
 //! every numeric value is a double.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const globals = @import("globals.zig");
 const Reader = @import("reader.zig").Reader;
@@ -420,6 +421,17 @@ pub const Image = struct {
                     // One tile/strip backs every sample: decode it once.
                     const tile = try self.getTileOrStrip(alloc, x_tile, y_tile, 0, scratch);
                     defer alloc.free(tile);
+
+                    // Fast path: interleaved output whose pixel layout is
+                    // byte-identical to the decoded chunky block (the common
+                    // 8-bit RGB histopathology case). Copy whole rows with
+                    // memcpy instead of the per-sample f64 scatter.
+                    if (interleave) {
+                        if (self.canBlitInterleaved(samples)) |es| {
+                            self.blitInterleavedBlock(tile, x_tile, y_tile, window, window_width, arrays[0], es);
+                            continue;
+                        }
+                    }
                     for (samples, 0..) |sample, si| {
                         self.scatterSample(
                             tile,
@@ -461,6 +473,119 @@ pub const Image = struct {
         }
     }
 
+    /// Byte size of a sample that can be raw-copied (no f64 round-trip) into
+    /// its output array: integer 8/16/32-bit or float 32/64-bit, where the
+    /// output element type matches the source exactly. Returns null for
+    /// sub-byte, odd, or float16 samples (which need normalization / widening).
+    fn rawCopyElemSize(self: Image, sample: usize) ?usize {
+        const fmt = self.sampleFormat(sample);
+        const bits = self.bitsPerSample(sample);
+        if (needsNormalization(fmt, bits)) return null;
+        switch (fmt) {
+            1, 2 => if (bits == 8 or bits == 16 or bits == 32) return bits / 8,
+            3 => {
+                // float16 is widened to f32 on read, so it is not a raw copy.
+                if (bits == 32) return 4;
+                if (bits == 64) return 8;
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    /// Whether an interleaved read can be satisfied by copying whole rows of the
+    /// chunky (planar config 1) block straight into the output. Requires all
+    /// samples selected in natural order, uniform raw-copyable element size, and
+    /// matching endianness. Returns that element size, else null.
+    fn canBlitInterleaved(self: Image, samples: []const usize) ?usize {
+        const spp = self.samplesPerPixel();
+        if (self.planarConfiguration() != 1) return null;
+        if (samples.len != spp) return null;
+        for (samples, 0..) |s, i| if (s != i) return null;
+        const es = self.rawCopyElemSize(0) orelse return null;
+        for (0..spp) |i| {
+            const e = self.rawCopyElemSize(i) orelse return null;
+            if (e != es) return null;
+        }
+        if (!(es == 1 or self.reader.little_endian == (builtin.cpu.arch.endian() == .little))) return null;
+        return es;
+    }
+
+    const Bounds = struct {
+        first_line: usize,
+        first_col: usize,
+        xstart: i64,
+        xmax: i64,
+        ystart: i64,
+        ymax: i64,
+    };
+
+    /// Source-space bounds of the intersection between block (x_tile,y_tile)
+    /// and the requested window. Shared by the fast blit and the f64 scatter.
+    fn blockBounds(self: Image, x_tile: usize, y_tile: usize, window: [4]i64) Bounds {
+        const tw = self.tileWidth();
+        const th = self.tileHeight();
+        const iw = self.width();
+        const ih = self.height();
+        const block_h = self.blockHeight(y_tile);
+        const first_line = y_tile * th;
+        const first_col = x_tile * tw;
+        const last_line = first_line + block_h;
+        const last_col = (x_tile + 1) * tw;
+        const ymax = minOf3i(
+            @as(i64, @intCast(block_h)),
+            @as(i64, @intCast(block_h)) - (@as(i64, @intCast(last_line)) - window[3]),
+            @as(i64, @intCast(ih)) - @as(i64, @intCast(first_line)),
+        );
+        const xmax = minOf3i(
+            @as(i64, @intCast(tw)),
+            @as(i64, @intCast(tw)) - (@as(i64, @intCast(last_col)) - window[2]),
+            @as(i64, @intCast(iw)) - @as(i64, @intCast(first_col)),
+        );
+        return .{
+            .first_line = first_line,
+            .first_col = first_col,
+            .xstart = @max(0, window[0] - @as(i64, @intCast(first_col))),
+            .xmax = xmax,
+            .ystart = @max(0, window[1] - @as(i64, @intCast(first_line))),
+            .ymax = ymax,
+        };
+    }
+
+    /// Fast path: memcpy each intersecting row of a chunky block directly into
+    /// the interleaved output. `es` is the (uniform) per-sample byte size.
+    fn blitInterleavedBlock(
+        self: Image,
+        tile: []const u8,
+        x_tile: usize,
+        y_tile: usize,
+        window: [4]i64,
+        window_width: usize,
+        out: TypedArray,
+        es: usize,
+    ) void {
+        const tw = self.tileWidth();
+        const spp = self.samplesPerPixel();
+        const pixel_bytes = spp * es; // == bytesPerPixel for uniform samples
+        const b = self.blockBounds(x_tile, y_tile, window);
+        if (b.xmax <= b.xstart) return;
+        const count: usize = @intCast(b.xmax - b.xstart);
+        const dst = out.bytes();
+        const first_line_i: i64 = @intCast(b.first_line);
+        const first_col_i: i64 = @intCast(b.first_col);
+
+        var y = b.ystart;
+        while (y < b.ymax) : (y += 1) {
+            const yu: usize = @intCast(y);
+            const out_row: usize = @intCast(y + first_line_i - window[1]);
+            const out_col0: usize = @intCast(b.xstart + first_col_i - window[0]);
+            const src_byte = (yu * tw + @as(usize, @intCast(b.xstart))) * pixel_bytes;
+            const dst_byte = (out_row * window_width + out_col0) * pixel_bytes;
+            const n = count * pixel_bytes;
+            @memcpy(dst[dst_byte..][0..n], tile[src_byte..][0..n]);
+        }
+    }
+
     /// Scatter one sample from a decoded tile/strip buffer into the output
     /// raster(s). Pure aside from the writes into `arrays`.
     fn scatterSample(
@@ -479,35 +604,64 @@ pub const Image = struct {
         interleave: bool,
     ) void {
         const tw = self.tileWidth();
-        const th = self.tileHeight();
-        const iw = self.width();
-        const ih = self.height();
         const little = self.reader.little_endian;
+        const b = self.blockBounds(x_tile, y_tile, window);
+        const first_line_i: i64 = @intCast(b.first_line);
+        const first_col_i: i64 = @intCast(b.first_col);
 
-        const block_h = self.blockHeight(y_tile);
-        const first_line = y_tile * th;
-        const first_col = x_tile * tw;
-        const last_line = first_line + block_h;
-        const last_col = (x_tile + 1) * tw;
-
-        const ymax = minOf3i(
-            @as(i64, @intCast(block_h)),
-            @as(i64, @intCast(block_h)) - (@as(i64, @intCast(last_line)) - window[3]),
-            @as(i64, @intCast(ih)) - @as(i64, @intCast(first_line)),
-        );
-        const xmax = minOf3i(
-            @as(i64, @intCast(tw)),
-            @as(i64, @intCast(tw)) - (@as(i64, @intCast(last_col)) - window[2]),
-            @as(i64, @intCast(iw)) - @as(i64, @intCast(first_col)),
-        );
+        // Fast path: raw byte copy when the sample maps directly onto its output
+        // element (no f64 round-trip, no per-sample coercion). Falls back to the
+        // geotiff.js-faithful f64 loop for sub-byte / mismatched cases.
+        if (self.rawCopyElemSize(sample)) |es| {
+            if (es == 1 or little == (builtin.cpu.arch.endian() == .little)) {
+                if (b.xmax > b.xstart) {
+                    const count: usize = @intCast(b.xmax - b.xstart);
+                    var y = b.ystart;
+                    while (y < b.ymax) : (y += 1) {
+                        const yu: usize = @intCast(y);
+                        const out_row: usize = @intCast(y + first_line_i - window[1]);
+                        const out_col0: usize = @intCast(b.xstart + first_col_i - window[0]);
+                        const src_row = (yu * tw + @as(usize, @intCast(b.xstart))) * bpp + src_sample_offset;
+                        if (interleave) {
+                            const dst = arrays[0].bytes();
+                            var elem = (out_row * window_width + out_col0) * nsamples + si;
+                            var sbyte = src_row;
+                            var i: usize = 0;
+                            while (i < count) : (i += 1) {
+                                @memcpy(dst[elem * es ..][0..es], tile[sbyte..][0..es]);
+                                elem += nsamples;
+                                sbyte += bpp;
+                            }
+                        } else {
+                            const dst = arrays[si].bytes();
+                            const dbase = out_row * window_width + out_col0;
+                            if (bpp == es and src_sample_offset == 0) {
+                                // Source and destination both contiguous: one memcpy.
+                                @memcpy(dst[dbase * es ..][0 .. count * es], tile[src_row..][0 .. count * es]);
+                            } else {
+                                var elem = dbase;
+                                var sbyte = src_row;
+                                var i: usize = 0;
+                                while (i < count) : (i += 1) {
+                                    @memcpy(dst[elem * es ..][0..es], tile[sbyte..][0..es]);
+                                    elem += 1;
+                                    sbyte += bpp;
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
 
         const fmt = self.sampleFormat(sample);
         const bits = self.bitsPerSample(sample);
 
-        var y: i64 = @max(0, window[1] - @as(i64, @intCast(first_line)));
-        while (y < ymax) : (y += 1) {
-            var x: i64 = @max(0, window[0] - @as(i64, @intCast(first_col)));
-            while (x < xmax) : (x += 1) {
+        var y: i64 = b.ystart;
+        while (y < b.ymax) : (y += 1) {
+            var x: i64 = b.xstart;
+            while (x < b.xmax) : (x += 1) {
                 const yu: usize = @intCast(y);
                 const xu: usize = @intCast(x);
                 const pixel_offset = (yu * tw + xu) * bpp;
@@ -518,8 +672,8 @@ pub const Image = struct {
                     bits,
                     little,
                 );
-                const out_row: usize = @intCast(y + @as(i64, @intCast(first_line)) - window[1]);
-                const out_col: usize = @intCast(x + @as(i64, @intCast(first_col)) - window[0]);
+                const out_row: usize = @intCast(y + first_line_i - window[1]);
+                const out_col: usize = @intCast(x + first_col_i - window[0]);
                 if (interleave) {
                     const wc = (out_row * window_width + out_col) * nsamples + si;
                     arrays[0].set(wc, value);
