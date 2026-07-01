@@ -10,6 +10,17 @@ const Allocator = std.mem.Allocator;
 
 fn decodeRowAcc(comptime T: type, row: []T, stride: usize) void {
     if (row.len <= stride) return;
+    // For chunky data (planar config 1) `stride == samplesPerPixel`, so the
+    // recurrence row[i+stride] += row[i] is `stride` independent per-channel
+    // accumulation chains. Carry them in one SIMD register and add a whole
+    // pixel per step. `+%` maps to i8x16/i16x8/i32x4 wrapping add, so the
+    // result is bit-identical to the scalar loop (matching geotiff.js).
+    switch (stride) {
+        2 => return decodeRowAccVec(T, 2, row),
+        3 => return decodeRowAccVec(T, 3, row),
+        4 => return decodeRowAccVec(T, 4, row),
+        else => {},
+    }
     var offset: usize = 0;
     var length = row.len - stride;
     while (true) {
@@ -20,6 +31,25 @@ fn decodeRowAcc(comptime T: type, row: []T, stride: usize) void {
         }
         if (length <= stride) break;
         length -= stride;
+    }
+}
+
+/// Lane-parallel horizontal accumulation for a fixed channel count (`lanes`).
+/// One `@Vector(lanes, T)` accumulator holds every channel's running sum; each
+/// step adds one pixel and stores. Falls back to a scalar tail if the row
+/// length is not a whole number of pixels (shouldn't happen for chunky data).
+fn decodeRowAccVec(comptime T: type, comptime lanes: usize, row: []T) void {
+    const V = @Vector(lanes, T);
+    if (row.len < lanes * 2) return; // nothing to accumulate onto
+    var acc: V = row[0..lanes].*;
+    var off: usize = lanes;
+    while (off + lanes <= row.len) : (off += lanes) {
+        acc +%= @as(V, row[off..][0..lanes].*);
+        row[off..][0..lanes].* = acc;
+    }
+    // Ragged tail (partial pixel): finish with the scalar recurrence.
+    while (off < row.len) : (off += 1) {
+        row[off] = row[off] +% row[off - lanes];
     }
 }
 
@@ -121,4 +151,44 @@ test "horizontal predictor 8-bit, 3 samples (RGB)" {
     var block = [_]u8{ 100, 50, 25, 5, 6, 7 };
     try applyPredictor(std.testing.allocator, &block, 2, 2, 1, &[_]u32{ 8, 8, 8 }, 1, true);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 100, 50, 25, 105, 56, 32 }, &block);
+}
+
+// Scalar reference recurrence used to validate the SIMD lane-parallel path.
+fn decodeRowAccScalar(comptime T: type, row: []T, stride: usize) void {
+    if (row.len <= stride) return;
+    var offset: usize = 0;
+    var length = row.len - stride;
+    while (true) {
+        var i: usize = stride;
+        while (i > 0) : (i -= 1) {
+            row[offset + stride] = row[offset + stride] +% row[offset];
+            offset += 1;
+        }
+        if (length <= stride) break;
+        length -= stride;
+    }
+}
+
+test "vector accumulation is bit-identical to scalar across strides/types" {
+    var prng = std.Random.DefaultPrng.init(0xB16B00B5);
+    const rnd = prng.random();
+    inline for (.{ u8, u16, u32 }) |T| {
+        inline for (.{ 2, 3, 4 }) |stride| {
+            // Chunky rows are always a whole number of pixels (multiples of stride).
+            for ([_]usize{ stride, stride * 5, stride * 64, stride * 17 }) |len| {
+                var a = try std.testing.allocator.alloc(T, len);
+                defer std.testing.allocator.free(a);
+                var b = try std.testing.allocator.alloc(T, len);
+                defer std.testing.allocator.free(b);
+                for (0..len) |k| {
+                    const v: T = @truncate(rnd.int(u32));
+                    a[k] = v;
+                    b[k] = v;
+                }
+                decodeRowAcc(T, a, stride); // dispatches to the vector path
+                decodeRowAccScalar(T, b, stride);
+                try std.testing.expectEqualSlices(T, b, a);
+            }
+        }
+    }
 }

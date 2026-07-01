@@ -53,6 +53,15 @@ pub fn build(b: *std.Build) void {
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
+        // Enable widely-baseline WASM extensions: simd128 unlocks @Vector /
+        // LLVM autovectorization; bulk_memory lets @memcpy/@memset lower to
+        // memory.copy/memory.fill (hot in scatter + inflate copyMatch).
+        .cpu_features_add = std.Target.wasm.featureSet(&.{
+            .simd128,
+            .bulk_memory,
+            .nontrapping_fptoint,
+            .sign_ext,
+        }),
     });
     const wasm_module = b.createModule(.{
         .root_source_file = b.path("src/wasm.zig"),
