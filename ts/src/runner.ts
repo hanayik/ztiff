@@ -92,6 +92,7 @@ interface Exports {
     y1: number,
     interleave: number,
   ): number;
+  gt_read_rgb(handle: number, index: number, x0: number, y0: number, x1: number, y1: number): number;
   gt_stream_open(fileSize: number): number;
   gt_stream_add_chunk(handle: number, offset: number, ptr: number, len: number): number;
   gt_stream_parse(handle: number): number;
@@ -500,6 +501,45 @@ export class WasmRunner {
         for (const off of m.offsets) stagedSet!.add(off);
       }),
     );
+  }
+
+  /**
+   * Read the window as display-ready interleaved RGB (Uint8, 3 samples/pixel),
+   * applying the PhotometricInterpretation (RGB / greyscale / palette / CMYK /
+   * YCbCr / CIELab). Returns a single-array RasterResult (dtype uint8).
+   */
+  readRGB(
+    handle: number,
+    index: number,
+    opts: { window?: [number, number, number, number] } = {},
+  ): RasterResult {
+    const e = this.exports;
+    const w = opts.window ?? [-1, -1, -1, -1];
+    const code = e.gt_read_rgb(handle, index, w[0], w[1], w[2], w[3]);
+    if (code !== 0) throw new Error(`gt_read_rgb failed (code ${code})`);
+    return this.collectResult();
+  }
+
+  /** Streaming counterpart of `readRGB` (prefetch tiles, retry on need-more). */
+  async readRGBStream(
+    handle: number,
+    index: number,
+    fetch: RangeFetcher,
+    opts: { window?: [number, number, number, number] } = {},
+  ): Promise<RasterResult> {
+    const e = this.exports;
+    const w = opts.window ?? [-1, -1, -1, -1];
+    await this.prefetchWindow(handle, index, w, fetch);
+    for (;;) {
+      const code = e.gt_read_rgb(handle, index, w[0], w[1], w[2], w[3]);
+      if (code === 0) break;
+      if (code === NEED_MORE) {
+        await this.fetchNeeded(handle, fetch);
+        continue;
+      }
+      throw new Error(`gt_read_rgb failed (code ${code})`);
+    }
+    return this.collectResult();
   }
 
   /** Read the currently-staged raster result out of WASM memory. */

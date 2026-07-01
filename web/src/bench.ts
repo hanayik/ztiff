@@ -51,11 +51,32 @@ function tileGrid(level: LevelInfo, tileSize: number): Rect[] {
   return rects;
 }
 
-/** Convert an interleaved tile to RGBA and blit onto the level-sized canvas. */
-function drawTile(ctx: CanvasRenderingContext2D, tile: TileResult, x0: number, y0: number): void {
+/** Convert an interleaved tile to RGBA and blit onto the level-sized canvas.
+ *  `photometric` selects the colour model: 6 = YCbCr (JPEG whole-slide images)
+ *  is converted to RGB via the JFIF formula; everything else is treated as
+ *  RGB(A)/greyscale as before. */
+function drawTile(
+  ctx: CanvasRenderingContext2D,
+  tile: TileResult,
+  x0: number,
+  y0: number,
+  photometric: number,
+): void {
   const { data, width, height, samples } = tile;
   const rgba = new Uint8ClampedArray(width * height * 4);
-  if (samples >= 3) {
+  if (samples >= 3 && photometric === 6) {
+    // YCbCr -> RGB (BT.601 / JFIF).
+    for (let i = 0, p = 0; i < width * height; i++, p += 4) {
+      const s = i * samples;
+      const Y = data[s];
+      const Cb = data[s + 1] - 128;
+      const Cr = data[s + 2] - 128;
+      rgba[p] = Y + 1.402 * Cr;
+      rgba[p + 1] = Y - 0.344136 * Cb - 0.714136 * Cr;
+      rgba[p + 2] = Y + 1.772 * Cb;
+      rgba[p + 3] = 255;
+    }
+  } else if (samples >= 3) {
     for (let i = 0, p = 0; i < width * height; i++, p += 4) {
       const s = i * samples;
       rgba[p] = data[s];
@@ -108,7 +129,7 @@ export async function runBenchmark(
   function pump(): void {
     if (queue.length) {
       const d0 = performance.now();
-      for (const q of queue.splice(0)) drawTile(ctx, q.tile, q.rect[0], q.rect[1]);
+      for (const q of queue.splice(0)) drawTile(ctx, q.tile, q.rect[0], q.rect[1], level.photometric);
       drawMs += performance.now() - d0;
     }
     if (decoding || queue.length) requestAnimationFrame(pump);

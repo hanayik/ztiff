@@ -124,6 +124,26 @@ export class ZigGeoTIFFImage {
     out.height = res.height;
     return out;
   }
+
+  /**
+   * Read the image (or `window`) as display-ready interleaved RGB — a single
+   * `Uint8Array` of 3 samples/pixel with the PhotometricInterpretation applied
+   * (RGB / greyscale / palette / CMYK / YCbCr / CIELab). Mirrors geotiff.js's
+   * `readRGB`. Ideal for painting straight to a canvas.
+   */
+  async readRGB(
+    options: { window?: [number, number, number, number] } = {},
+  ): Promise<InterleavedResult> {
+    const res: RasterResult = this.fetch
+      ? await this.runner.readRGBStream(this.handle, this.index, this.fetch, {
+          window: options.window,
+        })
+      : this.runner.readRGB(this.handle, this.index, { window: options.window });
+    const out = res.data[0] as InterleavedResult;
+    out.width = res.width;
+    out.height = res.height;
+    return out;
+  }
 }
 
 export class ZigGeoTIFF {

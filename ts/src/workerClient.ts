@@ -285,6 +285,35 @@ class WorkerConnection {
     }
   }
 
+  async readRGB(
+    handle: number,
+    index: number,
+    opts: { window?: [number, number, number, number] },
+  ): Promise<ReadRastersResult> {
+    this.inflight++;
+    try {
+      const r = await this.send<{ raster: any }>({
+        type: "readRGB",
+        handle,
+        index,
+        window: opts.window,
+      });
+      const raster = r.raster;
+      const data: TypedArray[] = raster.buffers.map(
+        (buf: ArrayBuffer, i: number) => new CTORS[raster.dtypes[i]](buf),
+      );
+      return {
+        width: raster.width,
+        height: raster.height,
+        samples: raster.samples,
+        interleaved: raster.interleaved,
+        data,
+      };
+    } finally {
+      this.inflight--;
+    }
+  }
+
   close(handle: number): Promise<void> {
     return this.send({ type: "close", handle }).then(() => undefined);
   }
@@ -337,6 +366,14 @@ export class PooledGeoTIFFImage {
   ): Promise<ReadRastersResult> {
     const w = this.pool.leastBusy();
     return this.pool.connections[w].readRasters(this.handles[w], this.index, opts);
+  }
+
+  /** Display-ready interleaved RGB (Uint8, 3/pixel), photometric applied. */
+  async readRGB(
+    opts: { window?: [number, number, number, number] } = {},
+  ): Promise<ReadRastersResult> {
+    const w = this.pool.leastBusy();
+    return this.pool.connections[w].readRGB(this.handles[w], this.index, opts);
   }
 }
 

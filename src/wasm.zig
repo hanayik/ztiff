@@ -343,6 +343,45 @@ export fn gt_read_rasters(
     return 0;
 }
 
+/// Read the window as display-ready interleaved RGB (3x u8/pixel), applying the
+/// PhotometricInterpretation (RGB / greyscale / palette / CMYK / YCbCr /
+/// CIELab). The result is exposed like an interleaved raster with dtype u8 and
+/// samples=3. Same window + streaming (NEED_MORE) semantics as gt_read_rasters.
+export fn gt_read_rgb(handle: i32, index: i32, x0: i32, y0: i32, x1: i32, y1: i32) i32 {
+    clearResult();
+    const img = imageAt(handle, index) orelse return -1;
+
+    const window: ?[4]i64 = if (x0 < 0 and y0 < 0 and x1 < 0 and y1 < 0)
+        null
+    else
+        .{ x0, y0, x1, y1 };
+
+    const rgb = img.readRGB(allocator, .{ .window = window }) catch |err| {
+        return switch (err) {
+            error.OutOfBounds => NEED_MORE,
+            error.OutOfMemory => -10,
+            error.UnsupportedCompression => -11,
+            error.UnsupportedDataFormat => -12,
+            error.UnsupportedPhotometric, error.MissingColorMap => -13,
+            else => -2,
+        };
+    };
+
+    const arrays = allocator.alloc(geotiff.TypedArray, 1) catch {
+        allocator.free(rgb.data);
+        return -10;
+    };
+    arrays[0] = .{ .u8s = rgb.data };
+    result = .{ .raster = .{
+        .width = rgb.width,
+        .height = rgb.height,
+        .samples = 3,
+        .interleaved = true,
+        .data = arrays,
+    } };
+    return 0;
+}
+
 export fn gt_result_width() i32 {
     const r = result orelse return -1;
     return @intCast(r.raster.width);

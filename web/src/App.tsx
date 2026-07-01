@@ -2,7 +2,21 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createEngines, type Engine, type EngineMode, type LevelInfo, type OpenSource } from "./engines";
 import { runBenchmark, type BenchResult } from "./bench";
 
-const TIF_URL = "/pyramid.tif";
+interface ImageChoice {
+  id: string;
+  label: string;
+  url: string;
+  /** Too large to load whole-file: only the streaming modes are allowed. */
+  streamOnly: boolean;
+}
+
+// The large image is served by a Vite dev middleware (see vite.config.ts) with
+// HTTP Range support; it only exists on the machine running the dev server.
+const IMAGES: ImageChoice[] = [
+  { id: "pyramid", label: "pyramid.tif (bundled, 54 MB)", url: "/pyramid.tif", streamOnly: false },
+  { id: "large", label: "E25417 OME-TIFF (large, local, stream only)", url: "/large-image.tif", streamOnly: true },
+];
+
 const HW = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
 
 interface EngineState {
@@ -12,6 +26,7 @@ interface EngineState {
 
 export function App() {
   const [status, setStatus] = useState("Idle — pick a mode, then click “Load file”.");
+  const [imageId, setImageId] = useState(IMAGES[0].id);
   const [bytes, setBytes] = useState<ArrayBuffer | null>(null);
   const [fileSize, setFileSize] = useState(0);
   const [gtjs, setGtjs] = useState<EngineState | null>(null);
@@ -26,6 +41,8 @@ export function App() {
 
   const jsCanvas = useRef<HTMLCanvasElement>(null);
   const zigCanvas = useRef<HTMLCanvasElement>(null);
+
+  const image = IMAGES.find((i) => i.id === imageId) ?? IMAGES[0];
 
   // Concurrency: pool size in worker-pool modes, 1 on the main thread / single-
   // runner streaming.
@@ -44,20 +61,26 @@ export function App() {
     gtjs?.engine.close();
     zig?.engine.close();
 
+    const streaming = mode === "stream" || mode === "stream-pool";
+    if (image.streamOnly && !streaming) {
+      setStatus(`“${image.label}” is too large to load whole-file — pick a Streaming mode.`);
+      return;
+    }
+
     let src: OpenSource;
-    if (mode === "stream" || mode === "stream-pool") {
+    if (streaming) {
       // Streaming: don't download the whole file — just learn its size, then
       // fetch tiles on demand via HTTP Range requests.
       setStatus("Streaming: reading header (HTTP Range) …");
-      const head = await fetch(TIF_URL, { method: "HEAD" });
+      const head = await fetch(image.url, { method: "HEAD" });
       const size = Number(head.headers.get("content-length")) || 0;
       setFileSize(size);
-      src = { kind: "url", url: TIF_URL, fileSize: size };
+      src = { kind: "url", url: image.url, fileSize: size };
     } else {
       let buf = bytes;
       if (!buf) {
-        setStatus("Fetching pyramid.tif …");
-        const resp = await fetch(TIF_URL);
+        setStatus(`Fetching ${image.label} …`);
+        const resp = await fetch(image.url);
         buf = await resp.arrayBuffer();
         setBytes(buf);
         setFileSize(buf.byteLength);
@@ -80,7 +103,7 @@ export function App() {
     setZig({ engine: z, levels: zl });
     setResults([]);
     setStatus(`Ready. ${gl.length} pyramid levels parsed by both engines.`);
-  }, [bytes, mode, poolSize, gtjs, zig]);
+  }, [bytes, mode, poolSize, gtjs, zig, image]);
 
   const run = useCallback(async () => {
     if (!gtjs || !zig) return;
@@ -145,6 +168,29 @@ export function App() {
       </header>
 
       <section className="controls">
+        <label>
+          Image
+          <select
+            value={imageId}
+            disabled={running}
+            onChange={(e) => {
+              setImageId(e.target.value);
+              closeEngines();
+              setBytes(null);
+              setFileSize(0);
+              setResults([]);
+              setLevel(0);
+              setStatus("Image changed — click “Load file” to (re)parse it.");
+            }}
+          >
+            {IMAGES.map((im) => (
+              <option key={im.id} value={im.id}>
+                {im.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
         <label>
           Mode
           <select

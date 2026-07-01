@@ -23,6 +23,7 @@ const jpeg = @import("jpeg.zig");
 const predictor = @import("predictor.zig");
 const ta = @import("typedarray.zig");
 const TypedArray = ta.TypedArray;
+const rgb = @import("rgb.zig");
 const source_mod = @import("source.zig");
 const Source = source_mod.Source;
 
@@ -57,6 +58,13 @@ pub const Raster = struct {
     interleaved: bool,
     /// When `interleaved`, holds a single array; otherwise one per sample.
     data: []TypedArray,
+};
+
+/// Interleaved 3-channel RGB (u8) plus the window dimensions.
+pub const RGB = struct {
+    width: usize,
+    height: usize,
+    data: []u8,
 };
 
 pub const ReadOptions = struct {
@@ -424,6 +432,58 @@ pub const Image = struct {
         };
     }
 
+    /// Interleaved, display-ready RGB (3x u8 per pixel), applying the image's
+    /// PhotometricInterpretation. Port of geotiff.js `readRGB`: RGB is returned
+    /// as-is; greyscale (white/black-is-zero), palette, CMYK, YCbCr and CIELab
+    /// are converted via `rgb.zig`. `options` accepts the same window as
+    /// `readRasters` (interleave/samples are ignored — output is always RGB).
+    pub fn readRGB(self: Image, alloc: Allocator, options: ReadOptions) !RGB {
+        const photo: u16 = self.photometric() orelse 2;
+
+        // Decode all samples, interleaved, over the requested window.
+        const raster = try self.readRasters(alloc, .{
+            .window = options.window,
+            .samples = null,
+            .interleave = true,
+            .fill_value = options.fill_value,
+        });
+        defer {
+            for (raster.data) |arr| switch (arr) {
+                inline else => |v| alloc.free(v),
+            };
+            alloc.free(raster.data);
+        }
+        const src = raster.data[0];
+        const n = src.len();
+
+        // Materialize the interleaved samples as f64 for the pure converters.
+        const f = try alloc.alloc(f64, n);
+        defer alloc.free(f);
+        for (0..n) |i| f[i] = src.get(i);
+
+        const bits = self.bitsPerSample(0);
+        const max = std.math.pow(f64, 2.0, @floatFromInt(bits));
+
+        const data: []u8 = switch (photo) {
+            0 => try rgb.fromWhiteIsZero(alloc, f, max),
+            1 => try rgb.fromBlackIsZero(alloc, f, max),
+            2 => try fromRGB(alloc, f, self.samplesPerPixel()),
+            3 => blk: {
+                const cm = self.ifd.get(T.ColorMap) orelse return error.MissingColorMap;
+                const cmap = switch (cm) {
+                    .u16s => |v| v,
+                    else => return error.MissingColorMap,
+                };
+                break :blk try rgb.fromPalette(alloc, f, cmap);
+            },
+            5 => try rgb.fromCMYK(alloc, f),
+            6 => try rgb.fromYCbCr(alloc, f),
+            8 => try rgb.fromCIELab(alloc, f),
+            else => return error.UnsupportedPhotometric,
+        };
+        return .{ .width = raster.width, .height = raster.height, .data = data };
+    }
+
     fn readInto(
         self: Image,
         alloc: Allocator,
@@ -739,6 +799,32 @@ pub const Image = struct {
 
 fn minOf3i(a: i64, b: i64, c: i64) i64 {
     return @min(a, @min(b, c));
+}
+
+/// Photometric RGB: keep the first 3 channels of each pixel as u8. `spp` is the
+/// interleaved sample count (>= 3). Mirrors geotiff.js returning the raster
+/// unchanged for PhotometricInterpretation == RGB.
+fn fromRGB(alloc: Allocator, raster: []const f64, spp: usize) ![]u8 {
+    if (spp < 3) return error.UnsupportedDataFormat;
+    const pixels = raster.len / spp;
+    const out = try alloc.alloc(u8, pixels * 3);
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i + spp <= raster.len) : ({
+        i += spp;
+        j += 3;
+    }) {
+        out[j] = clampToU8(raster[i]);
+        out[j + 1] = clampToU8(raster[i + 1]);
+        out[j + 2] = clampToU8(raster[i + 2]);
+    }
+    return out;
+}
+
+fn clampToU8(v: f64) u8 {
+    if (v <= 0) return 0;
+    if (v >= 255) return 255;
+    return @intFromFloat(v);
 }
 
 /// Read a single sample value as f64 from `buffer` at `byte_offset`.

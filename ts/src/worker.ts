@@ -68,6 +68,13 @@ type Req =
       window?: [number, number, number, number];
       interleave?: boolean;
     }
+  | {
+      type: "readRGB";
+      id: number;
+      handle: number;
+      index: number;
+      window?: [number, number, number, number];
+    }
   | { type: "close"; id: number; handle: number };
 
 interface SerializedRaster {
@@ -193,6 +200,26 @@ self.onmessage = async (ev: MessageEvent<Req>) => {
         const p = readChain.then(doRead, doRead).then((res) => {
           // Shared-cache mode: drop this read's tiles; the main-thread cache
           // keeps the working set, so worker memory stays bounded.
+          if (bridged.has(msg.handle)) runner!.resetStream(msg.handle);
+          return res;
+        });
+        readChain = p.then(
+          () => undefined,
+          () => undefined,
+        );
+        const res = await p;
+        const { payload, transfer } = serialize(res);
+        post({ id: msg.id, ok: true, raster: payload }, transfer);
+        break;
+      }
+      case "readRGB": {
+        if (!runner) throw new Error("worker not initialized");
+        const fetcher = fetchers.get(msg.handle);
+        const doRead = (): Promise<RasterResult> =>
+          fetcher
+            ? runner!.readRGBStream(msg.handle, msg.index, fetcher, { window: msg.window })
+            : Promise.resolve(runner!.readRGB(msg.handle, msg.index, { window: msg.window }));
+        const p = readChain.then(doRead, doRead).then((res) => {
           if (bridged.has(msg.handle)) runner!.resetStream(msg.handle);
           return res;
         });

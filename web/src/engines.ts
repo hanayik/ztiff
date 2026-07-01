@@ -23,6 +23,8 @@ export interface LevelInfo {
   width: number;
   height: number;
   samples: number;
+  /** TIFF PhotometricInterpretation (2=RGB, 6=YCbCr, ...). */
+  photometric: number;
 }
 
 export type Rect = [number, number, number, number]; // [x0, y0, x1, y1]
@@ -62,6 +64,15 @@ function requireBytes(name: string, source: OpenSource): ArrayBuffer {
   return source.bytes;
 }
 
+/** PhotometricInterpretation for either image type (our getter, or geotiff.js's
+ *  fileDirectory tag). Defaults to 2 (RGB). */
+function photometricOf(img: any): number {
+  if (typeof img.getPhotometricInterpretation === "function") {
+    return img.getPhotometricInterpretation();
+  }
+  return img.fileDirectory?.PhotometricInterpretation ?? 2;
+}
+
 /** Vite bundles the zig worker from the sibling TS package. */
 function zigWorkerFactory(): Worker {
   return new Worker(new URL("../../ts/src/worker.ts", import.meta.url), { type: "module" });
@@ -87,6 +98,7 @@ export class GeoTiffJsEngine implements Engine {
         width: img.getWidth(),
         height: img.getHeight(),
         samples: img.getSamplesPerPixel(),
+        photometric: photometricOf(img),
       });
     }
     return levels;
@@ -133,6 +145,7 @@ export class GeoTiffJsPoolEngine implements Engine {
         width: img.getWidth(),
         height: img.getHeight(),
         samples: img.getSamplesPerPixel(),
+        photometric: photometricOf(img),
       });
     }
     return levels;
@@ -192,6 +205,7 @@ export class ZigGeoTiffEngine implements Engine {
         width: img.getWidth(),
         height: img.getHeight(),
         samples: img.getSamplesPerPixel(),
+        photometric: photometricOf(img),
       });
     }
     return levels;
@@ -246,6 +260,7 @@ export class ZigGeoTiffPoolEngine implements Engine {
         width: img.meta.width,
         height: img.meta.height,
         samples: img.meta.samples,
+        photometric: img.meta.photometric,
       });
     }
     return levels;
@@ -295,6 +310,7 @@ export class GeoTiffJsStreamEngine implements Engine {
         width: img.getWidth(),
         height: img.getHeight(),
         samples: img.getSamplesPerPixel(),
+        photometric: photometricOf(img),
       });
     }
     return levels;
@@ -351,6 +367,7 @@ export class ZigGeoTiffStreamEngine implements Engine {
         width: img.getWidth(),
         height: img.getHeight(),
         samples: img.getSamplesPerPixel(),
+        photometric: photometricOf(img),
       });
     }
     return levels;
@@ -401,6 +418,7 @@ export class GeoTiffJsStreamPoolEngine implements Engine {
         width: img.getWidth(),
         height: img.getHeight(),
         samples: img.getSamplesPerPixel(),
+        photometric: photometricOf(img),
       });
     }
     return levels;
@@ -457,6 +475,7 @@ export class ZigGeoTiffStreamPoolEngine implements Engine {
         width: img.meta.width,
         height: img.meta.height,
         samples: img.meta.samples,
+        photometric: img.meta.photometric,
       });
     }
     return levels;

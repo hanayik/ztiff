@@ -58,6 +58,24 @@ tiff.close();                                  // release WASM memory
 `readRasters` returns typed arrays sized to each sample's format/bit-depth
 (`Uint8Array`, `Int16Array`, `Float32Array`, …), exactly like geotiff.js.
 
+### Display-ready RGB (`readRGB`)
+
+`readRGB` returns a single interleaved `Uint8Array` (3 samples/pixel) with the
+image's **PhotometricInterpretation applied** — RGB is passed through; greyscale
+(white/black-is-zero), palette, CMYK, YCbCr and CIELab are converted. This is
+what you want for painting to a canvas (e.g. YCbCr JPEG whole-slide tiles, whose
+raw samples would otherwise look miscoloured). Mirrors geotiff.js's `readRGB`.
+
+```ts
+const image = await tiff.getImage();
+const rgb = await image.readRGB({ window: [x, y, x + w, y + h] });
+const imageData = new ImageData(new Uint8ClampedArray(rgb.buffer), rgb.width, rgb.height);
+// (rgb is RGB; expand to RGBA for canvas, or draw via an offscreen bitmap)
+```
+
+Works in every mode: main-thread, streaming (`fromUrl`/`fromBlob`/`fromSource`),
+and across the worker pool (`PooledGeoTIFFImage.readRGB`).
+
 ### Streaming very large images (tiled viewers, WSI slides)
 
 For gigapixel / whole-slide images you don't want the whole file in memory. In

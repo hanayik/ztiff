@@ -6,9 +6,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 fn clampU8(v: f64) u8 {
-    if (v <= 0) return 0;
-    if (v >= 255) return 255;
-    return @intFromFloat(v);
+    // Matches JS `Uint8ClampedArray` assignment: round to nearest, then clamp.
+    const r = @round(v);
+    if (r <= 0) return 0;
+    if (r >= 255) return 255;
+    return @intFromFloat(r);
 }
 
 /// Truncate toward zero into u8 with JS-`Uint8Array` wraparound semantics

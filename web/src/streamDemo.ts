@@ -82,12 +82,19 @@ async function main() {
       `(${((100 * total()) / fileSize).toFixed(1)}%)`,
   );
 
-  paint(rgb, rgb.width, rgb.height, image.getSamplesPerPixel());
+  paint(rgb, rgb.width, rgb.height, image.getSamplesPerPixel(), image.getPhotometricInterpretation());
   tiff.close();
 }
 
-/** Paint interleaved samples to the canvas (handles 1/3/4 samples per pixel). */
-function paint(data: Uint8Array, width: number, height: number, samples: number) {
+/** Paint interleaved samples to the canvas (handles 1/3/4 samples per pixel,
+ *  and YCbCr photometric = 6 via a JFIF conversion). */
+function paint(
+  data: Uint8Array,
+  width: number,
+  height: number,
+  samples: number,
+  photometric: number,
+) {
   const canvas = document.getElementById("view") as HTMLCanvasElement;
   canvas.width = width;
   canvas.height = height;
@@ -96,7 +103,15 @@ function paint(data: Uint8Array, width: number, height: number, samples: number)
   for (let i = 0; i < width * height; i++) {
     const s = i * samples;
     const d = i * 4;
-    if (samples >= 3) {
+    if (samples >= 3 && photometric === 6) {
+      const Y = data[s];
+      const Cb = data[s + 1] - 128;
+      const Cr = data[s + 2] - 128;
+      img.data[d] = Y + 1.402 * Cr;
+      img.data[d + 1] = Y - 0.344136 * Cb - 0.714136 * Cr;
+      img.data[d + 2] = Y + 1.772 * Cb;
+      img.data[d + 3] = 255;
+    } else if (samples >= 3) {
       img.data[d] = data[s];
       img.data[d + 1] = data[s + 1];
       img.data[d + 2] = data[s + 2];

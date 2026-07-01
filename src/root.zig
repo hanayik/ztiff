@@ -35,6 +35,7 @@ pub const TiePoint = tiff.TiePoint;
 
 pub const Image = image.Image;
 pub const Raster = image.Raster;
+pub const RGB = image.RGB;
 pub const ReadOptions = image.ReadOptions;
 pub const TypedArray = typedarray.TypedArray;
 pub const Source = source.Source;
