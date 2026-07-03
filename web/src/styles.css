@@ -68,6 +68,15 @@ button {
 select {
   min-width: 200px;
 }
+input[type="range"] {
+  min-width: 160px;
+  accent-color: var(--zig);
+  cursor: pointer;
+}
+input[type="range"]:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 button {
   background: var(--accent);
   color: #06122a;
@@ -149,11 +158,27 @@ figcaption {
   background: #000
     repeating-conic-gradient(#1a1d24 0% 25%, #14161c 0% 50%) 50% / 24px 24px;
   aspect-ratio: 1 / 1;
-  display: flex;
+  position: relative;
+  cursor: grab;
+  touch-action: none;
+}
+.canvas-wrap:active {
+  cursor: grabbing;
+}
+.canvas-stack {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 .canvas-wrap canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
   image-rendering: pixelated;
+}
+.canvas-wrap canvas.overlay {
+  pointer-events: none;
 }

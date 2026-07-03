@@ -13,6 +13,10 @@ ts/node_modules/
 # Test fixtures (regenerate via tests/scripts/setup_data.sh)
 tests/fixtures/
 
+# TIFF images (test/sample data, regenerate as needed)
+*.tif
+*.tiff
+
 # pixi throwaway env
 tests/scripts/.pixi/
 tests/scripts/pixi.lock

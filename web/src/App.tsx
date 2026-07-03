@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createEngines, type Engine, type EngineMode, type LevelInfo, type OpenSource } from "./engines";
 import { runBenchmark, type BenchResult } from "./bench";
+import {
+  MASKS,
+  clearOverlay,
+  drawMaskOverlay,
+  loadMask,
+  type LoadedMask,
+  type MaskId,
+} from "./mask";
 
 interface ImageChoice {
   id: string;
@@ -18,6 +26,27 @@ const IMAGES: ImageChoice[] = [
 ];
 
 const HW = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+
+const MAX_ZOOM = 60;
+
+interface View {
+  scale: number;
+  tx: number;
+  ty: number;
+}
+
+/** Keep the (square) content covering the box: clamp scale >= 1 and pan so no
+ *  empty gap shows at the edges. `w`/`h` are the viewport box size in px. */
+function clampView(v: View, w: number, h: number): View {
+  const scale = Math.min(MAX_ZOOM, Math.max(1, v.scale));
+  const minTx = Math.min(0, w * (1 - scale));
+  const minTy = Math.min(0, h * (1 - scale));
+  return {
+    scale,
+    tx: Math.min(0, Math.max(minTx, v.tx)),
+    ty: Math.min(0, Math.max(minTy, v.ty)),
+  };
+}
 
 interface EngineState {
   engine: Engine;
@@ -38,9 +67,22 @@ export function App() {
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState<BenchResult[]>([]);
   const [progress, setProgress] = useState<{ js: string; zig: string }>({ js: "", zig: "" });
+  const [maskId, setMaskId] = useState<MaskId>("none");
+  const [maskOpacity, setMaskOpacity] = useState(0.6);
+
+  // Shared pan/zoom for both viewports (kept in sync so the panes stay
+  // pixel-comparable). `scale` is a CSS multiplier on top of the fit-to-box
+  // size; tx/ty are pixel offsets within the (square) viewport box.
+  const [view, setView] = useState({ scale: 1, tx: 0, ty: 0 });
+  const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
 
   const jsCanvas = useRef<HTMLCanvasElement>(null);
   const zigCanvas = useRef<HTMLCanvasElement>(null);
+  const jsOverlay = useRef<HTMLCanvasElement>(null);
+  const zigOverlay = useRef<HTMLCanvasElement>(null);
+  const jsWrap = useRef<HTMLDivElement>(null);
+  const zigWrap = useRef<HTMLDivElement>(null);
+  const mask = useRef<LoadedMask | null>(null);
 
   const image = IMAGES.find((i) => i.id === imageId) ?? IMAGES[0];
 
@@ -150,6 +192,76 @@ export function App() {
       zig?.engine.close();
     };
   }, [gtjs, zig]);
+
+  // (Re)paint the mask overlay on both viewports for the current level. Loads
+  // (and caches) the selected mask on first use; clears the overlays for "none".
+  const refreshMask = useCallback(async () => {
+    if (maskId === "none") {
+      clearOverlay(jsOverlay.current);
+      clearOverlay(zigOverlay.current);
+      return;
+    }
+    if (mask.current?.id !== maskId) {
+      mask.current?.engine.close();
+      const choice = MASKS.find((m) => m.id === maskId)!;
+      mask.current = await loadMask(maskId, choice.url);
+    }
+    await Promise.all([
+      drawMaskOverlay(jsOverlay.current, mask.current, level, maskOpacity),
+      drawMaskOverlay(zigOverlay.current, mask.current, level, maskOpacity),
+    ]);
+  }, [maskId, level, maskOpacity]);
+
+  // Redraw the overlay whenever the mask selection or level changes, and once a
+  // benchmark has (re)painted the base image underneath it.
+  useEffect(() => {
+    void refreshMask();
+  }, [refreshMask, results]);
+
+  useEffect(() => () => mask.current?.engine.close(), []);
+
+  // Wheel-zoom toward the cursor. Attached natively (non-passive) so we can
+  // preventDefault the page scroll; state is shared across both viewports.
+  useEffect(() => {
+    const wraps = [jsWrap.current, zigWrap.current].filter(Boolean) as HTMLDivElement[];
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      setView((v) => {
+        const scale = Math.min(MAX_ZOOM, Math.max(1, v.scale * Math.exp(-e.deltaY * 0.0015)));
+        const k = scale / v.scale;
+        // Keep the point under the cursor fixed while scaling.
+        return clampView({ scale, tx: px - (px - v.tx) * k, ty: py - (py - v.ty) * k }, rect.width, rect.height);
+      });
+    };
+    wraps.forEach((w) => w.addEventListener("wheel", onWheel, { passive: false }));
+    return () => wraps.forEach((w) => w.removeEventListener("wheel", onWheel));
+  }, []);
+
+  const onPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    dragRef.current = { x: e.clientX, y: e.clientY, tx: view.tx, ty: view.ty };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }, [view.tx, view.ty]);
+
+  const onPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    setView((v) =>
+      clampView({ scale: v.scale, tx: d.tx + (e.clientX - d.x), ty: d.ty + (e.clientY - d.y) }, rect.width, rect.height),
+    );
+  }, []);
+
+  const onPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    dragRef.current = null;
+    e.currentTarget.releasePointerCapture(e.pointerId);
+  }, []);
+
+  const resetView = useCallback(() => setView({ scale: 1, tx: 0, ty: 0 }), []);
+
+  const transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`;
 
   const levels = gtjs?.levels ?? [];
   const speedup =
@@ -268,6 +380,34 @@ export function App() {
         <button onClick={run} disabled={!gtjs || !zig || running}>
           {running ? "Running…" : "Run benchmark"}
         </button>
+
+        <label>
+          Mask overlay
+          <select value={maskId} onChange={(e) => setMaskId(e.target.value as MaskId)}>
+            {MASKS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label>
+          Overlay opacity ({Math.round(maskOpacity * 100)}%)
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={maskOpacity}
+            disabled={maskId === "none"}
+            onChange={(e) => setMaskOpacity(Number(e.target.value))}
+          />
+        </label>
+
+        <button onClick={resetView} disabled={view.scale === 1 && view.tx === 0 && view.ty === 0}>
+          Reset zoom{view.scale > 1 ? ` (${view.scale.toFixed(1)}×)` : ""}
+        </button>
       </section>
 
       <p className="status">
@@ -321,16 +461,34 @@ export function App() {
           <figcaption>
             geotiff.js <span className="prog">{progress.js}</span>
           </figcaption>
-          <div className="canvas-wrap">
-            <canvas ref={jsCanvas} />
+          <div
+            className="canvas-wrap"
+            ref={jsWrap}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+          >
+            <div className="canvas-stack" style={{ transform }}>
+              <canvas ref={jsCanvas} />
+              <canvas ref={jsOverlay} className="overlay" />
+            </div>
           </div>
         </figure>
         <figure>
           <figcaption>
             zig-geotiff (WASM) <span className="prog">{progress.zig}</span>
           </figcaption>
-          <div className="canvas-wrap">
-            <canvas ref={zigCanvas} />
+          <div
+            className="canvas-wrap"
+            ref={zigWrap}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+          >
+            <div className="canvas-stack" style={{ transform }}>
+              <canvas ref={zigCanvas} />
+              <canvas ref={zigOverlay} className="overlay" />
+            </div>
           </div>
         </figure>
       </section>
