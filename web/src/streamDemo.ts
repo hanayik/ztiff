@@ -1,5 +1,5 @@
 /**
- * Minimal, framework-free demo of zig-geotiff **streaming** mode.
+ * Minimal, framework-free demo of ztiff **streaming** mode.
  *
  * It opens /pyramid.tif over HTTP *Range* requests (never downloading the whole
  * 54 MB file), reads only the tiles that intersect a small window, paints them
@@ -10,7 +10,7 @@
  * instead of one big download.
  */
 
-import { fromSource, type RangeFetcher } from "@hanayik/zig-geotiff";
+import { fromSource, type RangeFetcher } from "ztiff";
 
 const URL_PATH = "/pyramid.tif";
 

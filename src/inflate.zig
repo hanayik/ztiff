@@ -1,4 +1,4 @@
-//! Fast DEFLATE/zlib inflate, specialized for zig-geotiff's usage: the entire
+//! Fast DEFLATE/zlib inflate, specialized for ztiff's usage: the entire
 //! compressed block is resident in memory and the decompressed size is known
 //! up front. That lets us beat a general streaming decoder (and pako/zlib) by:
 //!

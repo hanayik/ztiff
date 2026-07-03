@@ -1,10 +1,9 @@
-//! zig-geotiff: a pure-Zig port of geotiff.js (the reading path).
+//! ztiff: a pure-Zig TIFF/BigTIFF decoder (the reading path of geotiff.js).
 //!
 //! Public surface mirrors geotiff.js where practical:
-//!   * `GeoTIFF.fromBytes` ~ `fromArrayBuffer`
-//!   * `GeoTIFF.getImage` / `imageCount`
-//!   * `Image.readRasters` ~ `GeoTIFFImage.readRasters`
-//!   * geo helpers `getOrigin` / `getResolution` / `getBoundingBox`
+//!   * `Tiff.fromBytes` ~ `fromArrayBuffer`
+//!   * `Tiff.getImage` / `imageCount`
+//!   * `Image.readRasters` ~ `GeoTIFFImage.readRasters (geotiff.js)`
 //!   * RGB conversions in `rgb`
 //!
 //! The native CLI (`main.zig`) and the WASM reactor (`wasm.zig`) are thin
@@ -26,12 +25,7 @@ pub const rgb = @import("rgb.zig");
 
 const tiff = @import("tiff.zig");
 
-pub const GeoTIFF = tiff.GeoTIFF;
-pub const getOrigin = tiff.getOrigin;
-pub const getResolution = tiff.getResolution;
-pub const getBoundingBox = tiff.getBoundingBox;
-pub const getTiePoints = tiff.getTiePoints;
-pub const TiePoint = tiff.TiePoint;
+pub const Tiff = tiff.Tiff;
 
 pub const Image = image.Image;
 pub const Raster = image.Raster;

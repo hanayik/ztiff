@@ -7,7 +7,7 @@ import { WasmRunner } from "./src/runner";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIX = join(HERE, "..", "tests", "fixtures");
-const runner = WasmRunner.initSync(readFileSync(join(HERE, "src", "geotiff.wasm"))) as any;
+const runner = WasmRunner.initSync(readFileSync(join(HERE, "src", "ztiff.wasm"))) as any;
 const e = (runner as any).exports;
 
 const name = process.argv[2] ?? "deflate.tiff";

@@ -12,7 +12,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { WasmRunner } from "../src/runner";
-import { GeoTIFFWorkerPool } from "../src/workerClient";
+import { TiffWorkerPool } from "../src/workerClient";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIX = join(HERE, "..", "..", "tests", "fixtures");
@@ -31,14 +31,14 @@ function inThread(name: string) {
 const workerFactory = () =>
   new Worker(new URL("../src/worker.ts", import.meta.url), { type: "module" });
 
-let pool: GeoTIFFWorkerPool;
+let pool: TiffWorkerPool;
 
 afterAll(() => {
   pool?.destroy();
 });
 
 test("worker pool decodes match the in-thread decoder", async () => {
-  pool = await GeoTIFFWorkerPool.create(undefined, { size: 3, workerFactory });
+  pool = await TiffWorkerPool.create(undefined, { size: 3, workerFactory });
 
   const files = ["stripped.tiff", "lzw.tiff", "deflate.tiff", "rgb.tiff", "zstd.tiff"];
 
@@ -100,7 +100,7 @@ test("worker pool STREAMING (HTTP Range) matches the in-thread decoder", async (
     },
   });
 
-  const streamPool = await GeoTIFFWorkerPool.create(undefined, { size: 3, workerFactory });
+  const streamPool = await TiffWorkerPool.create(undefined, { size: 3, workerFactory });
   try {
     const files = ["stripped.tiff", "lzw.tiff", "deflate.tiff", "rgb.tiff", "tiled.tiff"];
     const results = await Promise.all(

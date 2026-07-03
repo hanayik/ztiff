@@ -1,4 +1,4 @@
-// Embed the built geotiff.wasm into the TypeScript package as base64, so the
+// Embed the built ztiff.wasm into the TypeScript package as base64, so the
 // published library carries its own WASM and consumers never have to fetch or
 // supply a separate binary. Run automatically before build/typecheck/test (see
 // the `pre*` scripts in package.json); refresh after `zig build wasm`.
@@ -12,7 +12,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const wasmPath = resolve(here, "../../zig-out/bin/geotiff.wasm");
+const wasmPath = resolve(here, "../../zig-out/bin/ztiff.wasm");
 const outPath = resolve(here, "../src/wasm-inline.ts");
 
 const header =
@@ -26,7 +26,7 @@ if (!existsSync(wasmPath)) {
     "/** Decode the embedded WASM bytes. */\n" +
     "export function wasmBytes(): Uint8Array {\n" +
     "  throw new Error(\n" +
-    "    'Embedded geotiff.wasm is missing. Build it with `zig build wasm` at " +
+    "    'Embedded ztiff.wasm is missing. Build it with `zig build wasm` at " +
     "the repo root, then rebuild this package (bun run build).',\n" +
     "  )\n" +
     "}\n";

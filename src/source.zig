@@ -1,6 +1,6 @@
 //! Byte-range source abstraction.
 //!
-//! Historically zig-geotiff required the *entire* (Geo)TIFF to be resident in a
+//! Historically ztiff required the *entire* TIFF to be resident in a
 //! single `[]const u8`. That is fine for small files, but pathological for
 //! whole-slide histopathology images and other gigapixel rasters where a tiled
 //! viewer only ever wants a handful of tiles at a time.
@@ -144,7 +144,7 @@ pub const SliceStore = struct {
 
     /// Drop all staged ranges (retaining capacity). The backing buffers are
     /// owned elsewhere and must be freed by the caller. Parsed metadata is
-    /// unaffected (it lives in the GeoTIFF arena), so a handle can keep
+    /// unaffected (it lives in the Tiff arena), so a handle can keep
     /// decoding after a `clear` — the next read simply re-stages its tiles.
     pub fn clear(self: *SliceStore) void {
         self.chunks.clearRetainingCapacity();

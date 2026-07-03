@@ -3,7 +3,7 @@
  * them identically:
  *
  *   - "geotiff.js"  — the reference npm `geotiff` package.
- *   - "zig-geotiff" — our pure-Zig WASM port (main-thread runner).
+ *   - "ztiff" — our pure-Zig WASM port (main-thread runner).
  *
  * Both expose: open(bytes) -> per-level metadata, and readTile(level, window)
  * returning an interleaved RGB(A-agnostic) Uint8Array of the decoded region.
@@ -14,8 +14,8 @@ import {
   WasmRunner,
   fromArrayBuffer as zigFromArrayBuffer,
   fromUrl as zigFromUrl,
-  GeoTIFFWorkerPool,
-} from "@hanayik/zig-geotiff";
+  TiffWorkerPool,
+} from "ztiff";
 // The WASM is embedded in the package; no separate binary to fetch.
 
 export interface LevelInfo {
@@ -175,9 +175,9 @@ export class GeoTiffJsPoolEngine implements Engine {
   }
 }
 
-/** zig-geotiff WASM engine (main thread). */
+/** ztiff WASM engine (main thread). */
 export class ZigGeoTiffEngine implements Engine {
-  readonly name = "zig-geotiff (WASM)";
+  readonly name = "ztiff (WASM)";
   private static runnerPromise: Promise<WasmRunner> | null = null;
   private runner: WasmRunner | null = null;
   private tiff: Awaited<ReturnType<typeof zigFromArrayBuffer>> | null = null;
@@ -230,11 +230,11 @@ export class ZigGeoTiffEngine implements Engine {
   }
 }
 
-/** zig-geotiff engine using a pool of Web Workers, each with its own WASM. */
+/** ztiff engine using a pool of Web Workers, each with its own WASM. */
 export class ZigGeoTiffPoolEngine implements Engine {
-  readonly name = "zig-geotiff (WASM)";
-  private pool: GeoTIFFWorkerPool | null = null;
-  private tiff: Awaited<ReturnType<GeoTIFFWorkerPool["fromArrayBuffer"]>> | null = null;
+  readonly name = "ztiff (WASM)";
+  private pool: TiffWorkerPool | null = null;
+  private tiff: Awaited<ReturnType<TiffWorkerPool["fromArrayBuffer"]>> | null = null;
   private images = new Map<number, any>();
 
   constructor(private readonly poolSize: number) {}
@@ -242,7 +242,7 @@ export class ZigGeoTiffPoolEngine implements Engine {
   async open(source: OpenSource): Promise<LevelInfo[]> {
     const bytes = requireBytes(this.name, source);
     // Workers use their embedded WASM (no bytes passed).
-    this.pool = await GeoTIFFWorkerPool.create(undefined, {
+    this.pool = await TiffWorkerPool.create(undefined, {
       size: this.poolSize,
       workerFactory: zigWorkerFactory,
     });
@@ -335,12 +335,12 @@ export class GeoTiffJsStreamEngine implements Engine {
 }
 
 /**
- * zig-geotiff streaming engine (main thread): opens by URL and streams tiles on
+ * ztiff streaming engine (main thread): opens by URL and streams tiles on
  * demand through the WASM range-fetch protocol. Only the tiles overlapping each
  * requested window are downloaded (once) — the whole file is never resident.
  */
 export class ZigGeoTiffStreamEngine implements Engine {
-  readonly name = "zig-geotiff (WASM)";
+  readonly name = "ztiff (WASM)";
   private static runnerPromise: Promise<WasmRunner> | null = null;
   private runner: WasmRunner | null = null;
   private tiff: Awaited<ReturnType<typeof zigFromUrl>> | null = null;
@@ -445,21 +445,21 @@ export class GeoTiffJsStreamPoolEngine implements Engine {
 }
 
 /**
- * zig-geotiff streaming across a Web Worker pool. Each worker opens the URL and
+ * ztiff streaming across a Web Worker pool. Each worker opens the URL and
  * fetches + decodes the tiles routed to it, so network I/O and decode run in
  * parallel across cores with no thread holding the whole file.
  */
 export class ZigGeoTiffStreamPoolEngine implements Engine {
-  readonly name = "zig-geotiff (WASM)";
-  private pool: GeoTIFFWorkerPool | null = null;
-  private tiff: Awaited<ReturnType<GeoTIFFWorkerPool["fromUrl"]>> | null = null;
+  readonly name = "ztiff (WASM)";
+  private pool: TiffWorkerPool | null = null;
+  private tiff: Awaited<ReturnType<TiffWorkerPool["fromUrl"]>> | null = null;
   private images = new Map<number, any>();
 
   constructor(private readonly poolSize: number) {}
 
   async open(source: OpenSource): Promise<LevelInfo[]> {
     if (source.kind !== "url") throw new Error(`${this.name}: streaming needs a url`);
-    this.pool = await GeoTIFFWorkerPool.create(undefined, {
+    this.pool = await TiffWorkerPool.create(undefined, {
       size: this.poolSize,
       workerFactory: zigWorkerFactory,
     });
@@ -502,7 +502,7 @@ export class ZigGeoTiffStreamPoolEngine implements Engine {
   }
 }
 
-/** Build the (geotiff.js, zig-geotiff) engine pair for a given mode. */
+/** Build the (geotiff.js, ztiff) engine pair for a given mode. */
 export function createEngines(mode: EngineMode, poolSize: number): [Engine, Engine] {
   if (mode === "pool") {
     return [new GeoTiffJsPoolEngine(poolSize), new ZigGeoTiffPoolEngine(poolSize)];

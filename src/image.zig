@@ -1,4 +1,4 @@
-//! GeoTIFF sub-file image: raster reading over strips/tiles.
+//! TIFF sub-file image: raster reading over strips/tiles.
 //!
 //! Port of `geotiffimage.js` (the reading path). Tile/strip bytes are fetched
 //! through a `Source` (in-memory zero-copy, or streamed on demand), so the

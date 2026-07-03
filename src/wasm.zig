@@ -16,7 +16,7 @@
 //! Passing x0==x1==y0==y1==-1 (i.e. window all -1) selects the whole image.
 
 const std = @import("std");
-const geotiff = @import("root.zig");
+const ztiff = @import("root.zig");
 
 const allocator = std.heap.wasm_allocator;
 
@@ -26,9 +26,9 @@ const allocator = std.heap.wasm_allocator;
 ///     and (re)parses / (re)reads until every needed range is present. See the
 ///     `gt_stream_*` protocol below.
 const Handle = struct {
-    tiff: ?geotiff.GeoTIFF = null,
+    tiff: ?ztiff.Tiff = null,
     bytes: ?[]u8 = null,
-    store: ?*geotiff.SliceStore = null,
+    store: ?*ztiff.SliceStore = null,
     chunks: std.ArrayListUnmanaged([]u8) = .empty,
 };
 
@@ -36,11 +36,11 @@ const max_handles = 64;
 var handles: [max_handles]?Handle = .{null} ** max_handles;
 
 const Result = struct {
-    raster: geotiff.Raster,
+    raster: ztiff.Raster,
 };
 var result: ?Result = null;
 
-fn freeTypedArray(arr: geotiff.TypedArray) void {
+fn freeTypedArray(arr: ztiff.TypedArray) void {
     switch (arr) {
         inline else => |v| allocator.free(v),
     }
@@ -63,7 +63,7 @@ export fn gt_free(ptr: [*]u8, len: usize) void {
 /// Returns a handle index, or -1 on failure.
 export fn gt_open(ptr: [*]u8, len: usize) i32 {
     const bytes = ptr[0..len];
-    const tiff = geotiff.GeoTIFF.fromBytes(allocator, bytes) catch {
+    const tiff = ztiff.Tiff.fromBytes(allocator, bytes) catch {
         allocator.free(bytes);
         return -1;
     };
@@ -98,7 +98,7 @@ fn handleAt(handle: i32) ?*Handle {
     return null;
 }
 
-fn imageAt(handle: i32, index: i32) ?geotiff.Image {
+fn imageAt(handle: i32, index: i32) ?ztiff.Image {
     const h = handleAt(handle) orelse return null;
     var t = &(h.tiff orelse return null);
     return t.getImage(@intCast(index)) catch null;
@@ -125,7 +125,7 @@ fn imageAt(handle: i32, index: i32) ?geotiff.Image {
 const NEED_MORE: i32 = -20;
 
 export fn gt_stream_open(file_size: f64) i32 {
-    const store = allocator.create(geotiff.SliceStore) catch return -1;
+    const store = allocator.create(ztiff.SliceStore) catch return -1;
     store.* = .{ .total_size = @intFromFloat(file_size) };
     for (&handles, 0..) |*slot, i| {
         if (slot.* == null) {
@@ -155,7 +155,7 @@ export fn gt_stream_parse(handle: i32) i32 {
     const h = handleAt(handle) orelse return -1;
     const store = h.store orelse return -1;
     if (h.tiff != null) return 0; // already parsed
-    const tiff = geotiff.GeoTIFF.fromSource(allocator, store.source()) catch |err| {
+    const tiff = ztiff.Tiff.fromSource(allocator, store.source()) catch |err| {
         return switch (err) {
             error.OutOfBounds => 1,
             error.OutOfMemory => -10,
@@ -269,30 +269,6 @@ export fn gt_sample_format(handle: i32, index: i32, sample: i32) i32 {
     return @intCast(img.sampleFormat(@intCast(sample)));
 }
 
-/// Write [minX, minY, maxX, maxY] as 4 f64 into out_ptr. Returns 0 on success.
-export fn gt_bbox(handle: i32, index: i32, out_ptr: [*]f64) i32 {
-    const img = imageAt(handle, index) orelse return -1;
-    const bbox = geotiff.getBoundingBox(img) catch return -2;
-    @memcpy(out_ptr[0..4], &bbox);
-    return 0;
-}
-
-/// Write [x, y, z] resolution as 3 f64 into out_ptr. Returns 0 on success.
-export fn gt_resolution(handle: i32, index: i32, out_ptr: [*]f64) i32 {
-    const img = imageAt(handle, index) orelse return -1;
-    const res = geotiff.getResolution(img) catch return -2;
-    @memcpy(out_ptr[0..3], &res);
-    return 0;
-}
-
-/// Write [x, y, z] origin as 3 f64 into out_ptr. Returns 0 on success.
-export fn gt_origin(handle: i32, index: i32, out_ptr: [*]f64) i32 {
-    const img = imageAt(handle, index) orelse return -1;
-    const o = geotiff.getOrigin(img) catch return -2;
-    @memcpy(out_ptr[0..3], &o);
-    return 0;
-}
-
 // --- Raster reading ----------------------------------------------------------
 
 fn clearResult() void {
@@ -367,7 +343,7 @@ export fn gt_read_rgb(handle: i32, index: i32, x0: i32, y0: i32, x1: i32, y1: i3
         };
     };
 
-    const arrays = allocator.alloc(geotiff.TypedArray, 1) catch {
+    const arrays = allocator.alloc(ztiff.TypedArray, 1) catch {
         allocator.free(rgb.data);
         return -10;
     };
@@ -451,7 +427,7 @@ export fn gt_bench_inflate(ptr: [*]u8, len: usize, expected: usize) i32 {
         allocator.free(o);
         bench_out = null;
     }
-    const out = geotiff.compression.inflateZlib(allocator, ptr[0..len], &.{}, expected) catch return -1;
+    const out = ztiff.compression.inflateZlib(allocator, ptr[0..len], &.{}, expected) catch return -1;
     bench_out = out;
     return @intCast(out.len);
 }

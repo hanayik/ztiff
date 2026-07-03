@@ -1,13 +1,13 @@
-# @hanayik/zig-geotiff
+# ztiff
 
-TypeScript bindings for [zig-geotiff](../README.md) — a pure-Zig WebAssembly
-port of [geotiff.js](https://github.com/geotiffjs/geotiff.js). The decoder runs
-in WASM (optionally inside Web Workers) and the API mirrors geotiff.js so it is
-close to a drop-in replacement for reading.
+TypeScript bindings for [ztiff](../README.md) — a pure-Zig WebAssembly
+TIFF/BigTIFF decoder (ported from [geotiff.js](https://github.com/geotiffjs/geotiff.js)).
+The decoder runs in WASM (optionally inside Web Workers) and the API mirrors
+geotiff.js so it is close to a drop-in replacement for reading.
 
 ## Install / build
 
-The compiled `geotiff.wasm` is **embedded** in the JS bundle (base64), so the
+The compiled `ztiff.wasm` is **embedded** in the JS bundle (base64), so the
 package is self-contained — consumers never fetch or supply a separate binary.
 
 ```bash
@@ -17,7 +17,7 @@ bun test ./tests     # differential tests vs the reference `geotiff` package
 ```
 
 The build runs `scripts/embed-wasm.mjs` (via the `generate:wasm` /
-`prebuild` / `pretest` hooks) which reads `zig-out/bin/geotiff.wasm` and writes
+`prebuild` / `pretest` hooks) which reads `zig-out/bin/ztiff.wasm` and writes
 `src/wasm-inline.ts` (git-ignored). Works in browsers, Bun and Node with no
 runtime-specific fetch/file logic.
 
@@ -25,12 +25,12 @@ runtime-specific fetch/file logic.
 
 1. **`WasmRunner`** — thin, synchronous binding to the WASM exports.
 2. **`ZigGeoTIFF` / `fromArrayBuffer`** — geotiff.js-style facade (main thread).
-3. **`GeoTIFFWorkerPool`** — runs decoding across a pool of Web Workers.
+3. **`TiffWorkerPool`** — runs decoding across a pool of Web Workers.
 
 ### 1. geotiff.js-style API (main thread)
 
 ```ts
-import { fromArrayBuffer } from "@hanayik/zig-geotiff";
+import { fromArrayBuffer } from "ztiff";
 
 // No WASM source needed — the module is embedded in the bundle.
 const resp = await fetch("example.tif");
@@ -38,8 +38,6 @@ const tiff = await fromArrayBuffer(await resp.arrayBuffer());
 
 const image = await tiff.getImage();          // first sub-file (IFD 0)
 console.log(image.getWidth(), image.getHeight(), image.getSamplesPerPixel());
-console.log(image.getBoundingBox());           // [minX, minY, maxX, maxY]
-console.log(image.getResolution());            // [x, y, z]
 
 // Per-sample arrays (one TypedArray per band) + width/height:
 const rasters = await image.readRasters();
@@ -85,7 +83,7 @@ adapted to the synchronous WASM boundary (the fetch is orchestrated from JS,
 with the core reporting exactly which range it needs).
 
 ```ts
-import { fromUrl, fromBlob, fromSource } from "@hanayik/zig-geotiff";
+import { fromUrl, fromBlob, fromSource } from "ztiff";
 
 // From a URL (uses HTTP Range requests; server must support them):
 const tiff = await fromUrl("https://example.com/huge-slide.tif");
@@ -114,16 +112,16 @@ still works but naturally fetches every tile — prefer windowed reads.
 
 #### Streaming across the worker pool
 
-Streaming also works with `GeoTIFFWorkerPool`. Byte ranges are fetched **once**
+Streaming also works with `TiffWorkerPool`. Byte ranges are fetched **once**
 on the main thread through a shared coalescing + LRU block cache and served to
 whichever worker needs them (workers drop their tiles after each read, so their
 memory stays bounded). This mirrors geotiff.js's Pool: fetch once, decode in
 parallel, no cross-worker duplication.
 
 ```ts
-import { GeoTIFFWorkerPool } from "@hanayik/zig-geotiff";
+import { TiffWorkerPool } from "ztiff";
 
-const pool = await GeoTIFFWorkerPool.create(undefined, { size: 8 });
+const pool = await TiffWorkerPool.create(undefined, { size: 8 });
 const tiff = await pool.fromUrl("https://example.com/huge-slide.tif");
 const image = await tiff.getImage(0);
 // Independent tile windows decode in parallel (least-busy worker routing):
@@ -140,7 +138,7 @@ To reuse a single instance (or supply your own WASM bytes / a precompiled
 argument:
 
 ```ts
-import { WasmRunner, fromArrayBuffer } from "@hanayik/zig-geotiff";
+import { WasmRunner, fromArrayBuffer } from "ztiff";
 
 const runner = await WasmRunner.init();          // embedded WASM (default)
 // const runner = await WasmRunner.init(myBytes); // or your own bytes/module
@@ -152,11 +150,11 @@ const tiff = await fromArrayBuffer(buffer, runner);
 Decoding heavy/compressed imagery off the UI thread, parallelized across cores:
 
 ```ts
-import { GeoTIFFWorkerPool } from "@hanayik/zig-geotiff";
+import { TiffWorkerPool } from "ztiff";
 
 // Each worker uses its own embedded WASM instance. Defaults to
 // navigator.hardwareConcurrency. Pass bytes as the first arg to override.
-const pool = await GeoTIFFWorkerPool.create(undefined, { size: 4 });
+const pool = await TiffWorkerPool.create(undefined, { size: 4 });
 
 const bytes = await (await fetch("example.tif")).arrayBuffer();
 const tiff = await pool.fromArrayBuffer(bytes);  // opened on every worker
@@ -177,7 +175,7 @@ pool.destroy();
 Bundlers that need an explicit worker entry can pass a `workerFactory`:
 
 ```ts
-const pool = await GeoTIFFWorkerPool.create(undefined, {
+const pool = await TiffWorkerPool.create(undefined, {
   size: 4,
   workerFactory: () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
 });
@@ -201,12 +199,12 @@ see `src/runner.ts`.
 
 ```
 src/runner.ts        # WASM binding (WasmRunner) incl. streaming (openStream)
-src/wasm-inline.ts   # generated: embedded geotiff.wasm as base64 (git-ignored)
+src/wasm-inline.ts   # generated: embedded ztiff.wasm as base64 (git-ignored)
 src/core.ts          # geotiff.js-style facade (fromArrayBuffer / fromUrl / fromBlob / fromSource)
 src/worker.ts        # Web Worker entry (runs the WASM decoder)
-src/workerClient.ts  # main-thread pool/client (GeoTIFFWorkerPool)
+src/workerClient.ts  # main-thread pool/client (TiffWorkerPool)
 src/index.ts         # package entry / re-exports
-scripts/embed-wasm.mjs # embeds zig-out/bin/geotiff.wasm -> src/wasm-inline.ts
+scripts/embed-wasm.mjs # embeds zig-out/bin/ztiff.wasm -> src/wasm-inline.ts
 tests/compare.test.ts# differential conformance vs npm `geotiff`
 tests/streaming.test.ts # streamed decode == in-memory decode (range-fetch protocol)
 tests/worker.test.ts # worker-pool smoke test

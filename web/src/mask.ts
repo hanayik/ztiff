@@ -3,7 +3,7 @@
  *
  * A mask is a single-channel binary TIFF pyramid that mirrors the base image's
  * level geometry (see tests/scripts/make_mask.py). We decode a whole pyramid
- * level through the zig-geotiff WASM engine and composite it onto a transparent
+ * level through the ztiff WASM engine and composite it onto a transparent
  * overlay canvas layered above the image canvas: foreground (>=128) is painted
  * as a translucent tint, background stays fully transparent.
  *
@@ -49,7 +49,7 @@ export interface LoadedMask {
   levels: LevelInfo[];
 }
 
-/** Fetch + open a mask by URL through a fresh zig-geotiff engine. */
+/** Fetch + open a mask by URL through a fresh ztiff engine. */
 export async function loadMask(id: MaskId, url: string): Promise<LoadedMask> {
   const resp = await fetch(url);
   const buf = await resp.arrayBuffer();

@@ -1,5 +1,5 @@
 /**
- * Package entry point for @hanayik/zig-geotiff.
+ * Package entry point for ztiff.
  *
  * Re-exports the high-level geotiff.js-compatible API plus the lower-level
  * `WasmRunner`. The caller supplies the WASM bytes to `WasmRunner.init`,
@@ -23,7 +23,7 @@ export type {
 } from "./core";
 
 export {
-  GeoTIFFWorkerPool,
+  TiffWorkerPool,
   PooledGeoTIFF,
   PooledGeoTIFFImage,
 } from "./workerClient";

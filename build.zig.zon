@@ -1,7 +1,7 @@
 .{
-    .name = .zig_geotiff,
+    .name = .ztiff,
     .version = "0.1.0",
-    .fingerprint = 0xd79b5a100423747a,
+    .fingerprint = 0x416dc05bd49c6c44,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
     .paths = .{

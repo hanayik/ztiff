@@ -1,5 +1,5 @@
 /**
- * Low-level binding to the zig-geotiff WASM reactor.
+ * Low-level binding to the ztiff WASM reactor.
  *
  * Wraps the `gt_*` exports (see `src/wasm.zig`) with a small, typed surface.
  * WASM linear memory can grow across calls, so every accessor re-derives its
@@ -80,9 +80,6 @@ interface Exports {
   gt_photometric(handle: number, index: number): number;
   gt_bits_per_sample(handle: number, index: number, sample: number): number;
   gt_sample_format(handle: number, index: number, sample: number): number;
-  gt_bbox(handle: number, index: number, out: number): number;
-  gt_resolution(handle: number, index: number, out: number): number;
-  gt_origin(handle: number, index: number, out: number): number;
   gt_read_rasters(
     handle: number,
     index: number,
@@ -329,35 +326,6 @@ export class WasmRunner {
   }
   sampleFormat(handle: number, index: number, sample: number): number {
     return this.exports.gt_sample_format(handle, index, sample);
-  }
-
-  private readVec(
-    fn: (handle: number, index: number, out: number) => number,
-    handle: number,
-    index: number,
-    n: number,
-  ): number[] | null {
-    const e = this.exports;
-    const out = e.gt_alloc(n * 8) >>> 0;
-    if (out === 0) throw new Error("gt_alloc failed");
-    try {
-      const code = fn.call(e, handle, index, out);
-      if (code !== 0) return null;
-      const view = new Float64Array(e.memory.buffer, out, n);
-      return Array.from(view);
-    } finally {
-      e.gt_free(out, n * 8);
-    }
-  }
-
-  boundingBox(handle: number, index: number): number[] | null {
-    return this.readVec(this.exports.gt_bbox, handle, index, 4);
-  }
-  resolution(handle: number, index: number): number[] | null {
-    return this.readVec(this.exports.gt_resolution, handle, index, 3);
-  }
-  origin(handle: number, index: number): number[] | null {
-    return this.readVec(this.exports.gt_origin, handle, index, 3);
   }
 
   readRasters(

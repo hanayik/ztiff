@@ -1,10 +1,10 @@
 const std = @import("std");
 
-/// Build script for zig-geotiff — a pure-Zig port of geotiffjs/geotiff.js
-/// (a GeoTIFF/TIFF decoder).
+/// Build script for ztiff — a pure-Zig TIFF/BigTIFF decoder (ported from the
+/// reading path of geotiffjs/geotiff.js).
 ///
 /// Primary targets:
-///   * native (macOS ARM on this machine) — produces the `geotiff` CLI
+///   * native (macOS ARM on this machine) — produces the `ztiff` CLI
 ///   * wasm32-freestanding (reactor)       — produces a memory-API WASM library
 ///
 /// The whole reading pipeline is pure Zig: TIFF/BigTIFF parsing, IFD/tag
@@ -31,13 +31,13 @@ pub fn build(b: *std.Build) void {
 
     // --- Native CLI executable ---------------------------------------------
     const exe = b.addExecutable(.{
-        .name = "geotiff",
+        .name = "ztiff",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "geotiff", .module = lib_module },
+                .{ .name = "ztiff", .module = lib_module },
             },
         }),
     });
@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
-    const run_step = b.step("run", "Build and run the geotiff CLI");
+    const run_step = b.step("run", "Build and run the ztiff CLI");
     run_step.dependOn(&run_cmd.step);
 
     // --- WebAssembly library (freestanding reactor, memory in/out API) -----
@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
         .optimize = if (optimize == .Debug) .ReleaseSmall else optimize,
     });
     const wasm_lib = b.addExecutable(.{
-        .name = "geotiff",
+        .name = "ztiff",
         .root_module = wasm_module,
     });
     wasm_lib.entry = .disabled;

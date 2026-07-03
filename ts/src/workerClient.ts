@@ -1,8 +1,8 @@
 /**
- * Main-thread client and worker pool for zig-geotiff.
+ * Main-thread client and worker pool for ztiff.
  *
  * Decoding runs entirely inside Web Workers (each owning its own WASM
- * instance), keeping the main thread free. A `GeoTIFFWorkerPool` spawns N
+ * instance), keeping the main thread free. A `TiffWorkerPool` spawns N
  * workers; a file is opened on every worker, and `readRasters` calls are routed
  * to the least-busy worker so independent tiles/images decode in parallel.
  *
@@ -35,9 +35,6 @@ export interface ImageMeta {
   photometric: number;
   bitsPerSample: number;
   sampleFormat: number;
-  boundingBox: number[] | null;
-  resolution: number[] | null;
-  origin: number[] | null;
 }
 
 export interface ReadRastersResult {
@@ -345,7 +342,7 @@ function freshCopy(src: ArrayBuffer | Uint8Array): ArrayBuffer {
 /** An opened file, decodable across the pool's workers. */
 export class PooledGeoTIFFImage {
   constructor(
-    private readonly pool: GeoTIFFWorkerPool,
+    private readonly pool: TiffWorkerPool,
     private readonly handles: number[],
     private readonly index: number,
     readonly meta: ImageMeta,
@@ -379,7 +376,7 @@ export class PooledGeoTIFFImage {
 
 export class PooledGeoTIFF {
   constructor(
-    private readonly pool: GeoTIFFWorkerPool,
+    private readonly pool: TiffWorkerPool,
     /** Per-worker handle for this file. */
     readonly handles: number[],
     /** Streaming cache id, when opened via `fromUrl` (else undefined). */
@@ -398,7 +395,7 @@ export class PooledGeoTIFF {
   }
 }
 
-export class GeoTIFFWorkerPool {
+export class TiffWorkerPool {
   /** @internal */ connections: WorkerConnection[] = [];
   /** @internal shared block caches for streaming reads, keyed by streamId. */
   private caches = new Map<number, BlockCache>();
@@ -409,8 +406,8 @@ export class GeoTIFFWorkerPool {
   static async create(
     wasmBytes?: ArrayBuffer | Uint8Array,
     options: PoolOptions = {},
-  ): Promise<GeoTIFFWorkerPool> {
-    const pool = new GeoTIFFWorkerPool();
+  ): Promise<TiffWorkerPool> {
+    const pool = new TiffWorkerPool();
     const size =
       options.size ??
       (typeof navigator !== "undefined" && navigator.hardwareConcurrency

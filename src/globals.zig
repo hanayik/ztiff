@@ -1,5 +1,5 @@
-//! TIFF/GeoTIFF constants: field types, tag dictionary, photometric
-//! interpretations and GeoKey names.
+//! TIFF constants: field types, tag dictionary and photometric
+//! interpretations.
 //!
 //! This mirrors `src/globals.js` from geotiff.js. Everything here is pure data
 //! plus small pure lookup functions.
@@ -77,7 +77,7 @@ pub const TagDef = struct {
     eager: bool = false,
 };
 
-/// The well-known TIFF/GeoTIFF tag dictionary, mirroring geotiff.js.
+/// The well-known TIFF tag dictionary, mirroring geotiff.js.
 /// Only tags that the decoder consults need precise `type`/`is_array`
 /// information; the rest are present for naming/inspection.
 pub const tag_dictionary = [_]TagDef{
@@ -155,12 +155,6 @@ pub const tag_dictionary = [_]TagDef{
     .{ .tag = 34675, .name = "ICC Profile" },
     .{ .tag = 42112, .name = "GDAL_METADATA" },
     .{ .tag = 42113, .name = "GDAL_NODATA", .type = .ascii, .eager = true },
-    .{ .tag = 33550, .name = "ModelPixelScale", .type = .double, .is_array = true, .eager = true },
-    .{ .tag = 33922, .name = "ModelTiepoint", .type = .double, .is_array = true, .eager = true },
-    .{ .tag = 34264, .name = "ModelTransformation", .type = .double, .is_array = true, .eager = true },
-    .{ .tag = 34735, .name = "GeoKeyDirectory", .type = .short, .is_array = true, .eager = true },
-    .{ .tag = 34736, .name = "GeoDoubleParams", .type = .double, .is_array = true, .eager = true },
-    .{ .tag = 34737, .name = "GeoAsciiParams", .type = .ascii, .eager = true },
     .{ .tag = 50674, .name = "LercParameters", .eager = true },
 };
 
@@ -180,66 +174,6 @@ pub fn tagByName(name: []const u8) ?u16 {
     return null;
 }
 
-/// GeoKey id -> name mapping (subset used for parsing the GeoKeyDirectory).
-pub const GeoKey = struct { id: u16, name: []const u8 };
-
-pub const geo_key_names = [_]GeoKey{
-    .{ .id = 1024, .name = "GTModelTypeGeoKey" },
-    .{ .id = 1025, .name = "GTRasterTypeGeoKey" },
-    .{ .id = 1026, .name = "GTCitationGeoKey" },
-    .{ .id = 2048, .name = "GeographicTypeGeoKey" },
-    .{ .id = 2049, .name = "GeogCitationGeoKey" },
-    .{ .id = 2050, .name = "GeogGeodeticDatumGeoKey" },
-    .{ .id = 2051, .name = "GeogPrimeMeridianGeoKey" },
-    .{ .id = 2052, .name = "GeogLinearUnitsGeoKey" },
-    .{ .id = 2053, .name = "GeogLinearUnitSizeGeoKey" },
-    .{ .id = 2054, .name = "GeogAngularUnitsGeoKey" },
-    .{ .id = 2055, .name = "GeogAngularUnitSizeGeoKey" },
-    .{ .id = 2056, .name = "GeogEllipsoidGeoKey" },
-    .{ .id = 2057, .name = "GeogSemiMajorAxisGeoKey" },
-    .{ .id = 2058, .name = "GeogSemiMinorAxisGeoKey" },
-    .{ .id = 2059, .name = "GeogInvFlatteningGeoKey" },
-    .{ .id = 2060, .name = "GeogAzimuthUnitsGeoKey" },
-    .{ .id = 2061, .name = "GeogPrimeMeridianLongGeoKey" },
-    .{ .id = 2062, .name = "GeogTOWGS84GeoKey" },
-    .{ .id = 3072, .name = "ProjectedCSTypeGeoKey" },
-    .{ .id = 3073, .name = "PCSCitationGeoKey" },
-    .{ .id = 3074, .name = "ProjectionGeoKey" },
-    .{ .id = 3075, .name = "ProjCoordTransGeoKey" },
-    .{ .id = 3076, .name = "ProjLinearUnitsGeoKey" },
-    .{ .id = 3077, .name = "ProjLinearUnitSizeGeoKey" },
-    .{ .id = 3078, .name = "ProjStdParallel1GeoKey" },
-    .{ .id = 3079, .name = "ProjStdParallel2GeoKey" },
-    .{ .id = 3080, .name = "ProjNatOriginLongGeoKey" },
-    .{ .id = 3081, .name = "ProjNatOriginLatGeoKey" },
-    .{ .id = 3082, .name = "ProjFalseEastingGeoKey" },
-    .{ .id = 3083, .name = "ProjFalseNorthingGeoKey" },
-    .{ .id = 3084, .name = "ProjFalseOriginLongGeoKey" },
-    .{ .id = 3085, .name = "ProjFalseOriginLatGeoKey" },
-    .{ .id = 3086, .name = "ProjFalseOriginEastingGeoKey" },
-    .{ .id = 3087, .name = "ProjFalseOriginNorthingGeoKey" },
-    .{ .id = 3088, .name = "ProjCenterLongGeoKey" },
-    .{ .id = 3089, .name = "ProjCenterLatGeoKey" },
-    .{ .id = 3090, .name = "ProjCenterEastingGeoKey" },
-    .{ .id = 3091, .name = "ProjCenterNorthingGeoKey" },
-    .{ .id = 3092, .name = "ProjScaleAtNatOriginGeoKey" },
-    .{ .id = 3093, .name = "ProjScaleAtCenterGeoKey" },
-    .{ .id = 3094, .name = "ProjAzimuthAngleGeoKey" },
-    .{ .id = 3095, .name = "ProjStraightVertPoleLongGeoKey" },
-    .{ .id = 3096, .name = "ProjRectifiedGridAngleGeoKey" },
-    .{ .id = 4096, .name = "VerticalCSTypeGeoKey" },
-    .{ .id = 4097, .name = "VerticalCitationGeoKey" },
-    .{ .id = 4098, .name = "VerticalDatumGeoKey" },
-    .{ .id = 4099, .name = "VerticalUnitsGeoKey" },
-};
-
-pub fn geoKeyName(id: u16) ?[]const u8 {
-    for (geo_key_names) |k| {
-        if (k.id == id) return k.name;
-    }
-    return null;
-}
-
 test "field type sizes" {
     try std.testing.expectEqual(@as(u32, 1), FieldType.byte.size());
     try std.testing.expectEqual(@as(u32, 2), FieldType.short.size());
@@ -252,6 +186,4 @@ test "tag lookup round-trips" {
     try std.testing.expectEqual(@as(?u16, 256), tagByName("ImageWidth"));
     try std.testing.expectEqualStrings("ImageWidth", tagDef(256).?.name);
     try std.testing.expect(tagDef(258).?.is_array);
-    try std.testing.expectEqual(@as(?[]const u8, null), geoKeyName(9999));
-    try std.testing.expectEqualStrings("GTModelTypeGeoKey", geoKeyName(1024).?);
 }

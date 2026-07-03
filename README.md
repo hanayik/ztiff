@@ -1,8 +1,9 @@
-# zig-geotiff
+# ztiff
 
-A pure-[Zig](https://ziglang.org) (0.16.0) port of
-[geotiff.js](https://github.com/geotiffjs/geotiff.js) — a GeoTIFF/TIFF image
-decoder — targeting **native (macOS ARM)** and **WebAssembly**, with an
+A pure-[Zig](https://ziglang.org) (0.16.0) TIFF/BigTIFF image decoder (ported
+from the reading path of
+[geotiff.js](https://github.com/geotiffjs/geotiff.js)) targeting **native
+(macOS ARM)** and **WebAssembly**, with an
 accompanying TypeScript package whose interface mirrors geotiff.js and runs the
 decoder inside Web Workers.
 
@@ -44,7 +45,7 @@ WASM build and compares every sample. **All in-scope fixtures match exactly**
 ```
 build.zig            # native CLI, `wasm` reactor, `test` steps
 src/
-  globals.zig        # field types, tag dictionary, photometric, GeoKey names
+  globals.zig        # field types, tag dictionary, photometric interpretations
   reader.zig         # endian-aware reads over an in-memory buffer
   ifd.zig            # IFD parsing + the tag Value model
   compression.zig    # raw / LZW / PackBits / Deflate / Zstd decoders
@@ -52,8 +53,8 @@ src/
   jpeg.zig           # baseline JPEG decoder (byte-exact port of jpeg.js)
   predictor.zig      # horizontal & floating-point prediction reversal
   typedarray.zig     # tagged-union output buffers (JS-like coercion)
-  image.zig          # GeoTIFFImage: readRasters over strips/tiles
-  tiff.zig           # GeoTIFF container (header + IFD chain) + geo helpers
+  image.zig          # Image: readRasters over strips/tiles
+  tiff.zig           # Tiff container (header + IFD chain)
   rgb.zig            # colorspace -> RGB conversions
   root.zig           # library entry / public surface
   main.zig           # native CLI (std.process.Init)
@@ -70,10 +71,10 @@ The spine is `src/tiff.zig` → `src/image.zig`. `main.zig` (native) and
 ## Building & testing
 
 ```bash
-zig build                 # native CLI -> zig-out/bin/geotiff
+zig build                 # native CLI -> zig-out/bin/ztiff
 zig build run -- file.tif # inspect a file (metadata + per-sample raster stats)
 zig build test            # Zig unit tests (inline in each module)
-zig build wasm            # WebAssembly reactor -> zig-out/bin/geotiff.wasm
+zig build wasm            # WebAssembly reactor -> zig-out/bin/ztiff.wasm
 ```
 
 ### Differential tests vs geotiff.js

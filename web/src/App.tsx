@@ -159,7 +159,7 @@ export function App() {
       : mode === "stream-pool" ? `streaming + pool ×${poolSize}`
       : "main thread";
 
-    // geotiff.js first, then zig-geotiff — never overlapping, for a fair
+    // geotiff.js first, then ztiff — never overlapping, for a fair
     // wall-clock comparison of each engine's throughput.
     setStatus(`Running geotiff.js (${modeLabel}) on level ${level} …`);
     const jsRes = await runBenchmark(gtjs.engine, gtjs.levels[level], jsCanvas.current!, {
@@ -170,7 +170,7 @@ export function App() {
       onProgress: (d, t) => setProgress((p) => ({ ...p, js: `${d}/${t} tiles` })),
     });
 
-    setStatus(`Running zig-geotiff (${modeLabel}) on level ${level} …`);
+    setStatus(`Running ztiff (${modeLabel}) on level ${level} …`);
     const zigRes = await runBenchmark(zig.engine, zig.levels[level], zigCanvas.current!, {
       level,
       tileSize,
@@ -272,7 +272,7 @@ export function App() {
   return (
     <div className="app">
       <header>
-        <h1>geotiff.js vs zig-geotiff (WASM)</h1>
+        <h1>geotiff.js vs ztiff (WASM)</h1>
         <p className="sub">
           Client-side pyramidal TIFF tile-decode benchmark — fetch, parse, and
           visualise a histopathology ROI pyramid. Main thread or Web Worker pool.
@@ -446,7 +446,7 @@ export function App() {
           </table>
           {speedup && (
             <p className="speedup">
-              zig-geotiff is{" "}
+              ztiff is{" "}
               <strong>
                 {speedup >= 1 ? `${speedup.toFixed(2)}× faster` : `${(1 / speedup).toFixed(2)}× slower`}
               </strong>{" "}
@@ -476,7 +476,7 @@ export function App() {
         </figure>
         <figure>
           <figcaption>
-            zig-geotiff (WASM) <span className="prog">{progress.zig}</span>
+            ztiff (WASM) <span className="prog">{progress.zig}</span>
           </figcaption>
           <div
             className="canvas-wrap"

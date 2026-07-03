@@ -3,7 +3,7 @@ import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 
-// Alias @hanayik/zig-geotiff to the local TS source so the demo always uses the
+// Alias ztiff to the local TS source so the demo always uses the
 // freshly-built WASM embedded in ../ts/src/wasm-inline.ts.
 const zigSrc = fileURLToPath(new URL("../ts/src/index.ts", import.meta.url));
 
@@ -68,7 +68,7 @@ export default defineConfig({
   plugins: [react(), rangeFilePlugin(LARGE_IMAGE_ROUTE, LARGE_IMAGE_PATH)],
   resolve: {
     alias: {
-      "@hanayik/zig-geotiff": zigSrc,
+      "ztiff": zigSrc,
     },
   },
   server: {

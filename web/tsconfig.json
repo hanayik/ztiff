@@ -13,7 +13,7 @@
     "noEmit": true,
     "types": ["node"],
     "paths": {
-      "@hanayik/zig-geotiff": ["../ts/src/index.ts"]
+      "ztiff": ["../ts/src/index.ts"]
     },
     "jsx": "react-jsx",
     "strict": true,

@@ -1,15 +1,15 @@
-//! Native `geotiff` command-line entry point.
+//! Native `ztiff` command-line entry point.
 //!
-//! Reads a (Geo)TIFF from disk and prints metadata plus a deterministic raster
+//! Reads a TIFF from disk and prints metadata plus a deterministic raster
 //! summary (per-sample count/min/max/sum) that doubles as a differential-test
 //! fingerprint against geotiff.js. Uses Zig 0.16's `std.process.Init` model.
 //!
 //! Usage:
-//!   geotiff <file.tif> [image-index]
+//!   ztiff <file.tif> [image-index]
 
 const std = @import("std");
-const geotiff = @import("geotiff");
-const FileSource = geotiff.FileSource;
+const ztiff = @import("ztiff");
+const FileSource = ztiff.FileSource;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -19,9 +19,9 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(arena);
     if (argv.len < 2 or (std.mem.eql(u8, argv[1], "--stream") and argv.len < 3)) {
         std.debug.print(
-            \\zig-geotiff — a pure-Zig GeoTIFF reader
+            \\ztiff — a pure-Zig TIFF reader
             \\
-            \\Usage: geotiff [--stream] <file.tif> [image-index]
+            \\Usage: ztiff [--stream] <file.tif> [image-index]
             \\
             \\  --stream   parse metadata and read rasters via positioned file
             \\             reads instead of loading the whole file into memory.
@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const path = argv[1];
-    // `geotiff --stream <file> [index]` opens the file as a synchronous,
+    // `ztiff --stream <file> [index]` opens the file as a synchronous,
     // positioned-read source and streams only the byte ranges it needs —
     // demonstrating that the whole file never has to be resident.
     const stream = std.mem.eql(u8, path, "--stream");
@@ -51,11 +51,11 @@ pub fn main(init: std.process.Init) !void {
             const f = try std.Io.Dir.cwd().openFile(io, file_path, .{});
             opened = f;
             file_source = try FileSource.init(f, io);
-            break :blk try geotiff.GeoTIFF.fromSource(gpa, file_source.source());
+            break :blk try ztiff.Tiff.fromSource(gpa, file_source.source());
         } else {
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file_path, gpa, .unlimited);
             // Leaked deliberately for the lifetime of `tiff` (freed at exit).
-            break :blk try geotiff.GeoTIFF.fromBytes(gpa, bytes);
+            break :blk try ztiff.Tiff.fromBytes(gpa, bytes);
         }
     };
     defer tiff.deinit();
@@ -74,13 +74,6 @@ pub fn main(init: std.process.Init) !void {
             image.compressionId(),   image.predictorId(),
         },
     );
-
-    if (geotiff.getBoundingBox(image)) |bbox| {
-        std.debug.print("bbox: [{d}, {d}, {d}, {d}]\n", .{ bbox[0], bbox[1], bbox[2], bbox[3] });
-    } else |_| {}
-    if (geotiff.getResolution(image)) |res| {
-        std.debug.print("resolution: [{d}, {d}, {d}]\n", .{ res[0], res[1], res[2] });
-    } else |_| {}
 
     const raster = try image.readRasters(gpa, .{});
     defer {

@@ -1,5 +1,5 @@
 /**
- * Web Worker entry point for zig-geotiff.
+ * Web Worker entry point for ztiff.
  *
  * Runs the WASM decoder off the main thread. The client (`workerClient.ts`)
  * sends commands; results (decoded raster buffers) are returned as transferable
@@ -173,9 +173,6 @@ self.onmessage = async (ev: MessageEvent<Req>) => {
             photometric: runner.photometric(handle, index),
             bitsPerSample: runner.bitsPerSample(handle, index, 0),
             sampleFormat: runner.sampleFormat(handle, index, 0),
-            boundingBox: runner.boundingBox(handle, index),
-            resolution: runner.resolution(handle, index),
-            origin: runner.origin(handle, index),
           },
         });
         break;

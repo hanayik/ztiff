@@ -1,5 +1,5 @@
 /**
- * High-level API mirroring geotiff.js, backed by the zig-geotiff WASM core.
+ * High-level API mirroring geotiff.js, backed by the ztiff WASM core.
  *
  * Usage parallels geotiff.js:
  *
@@ -71,22 +71,6 @@ export class ZigGeoTIFFImage {
   /** Tile height in pixels (RowsPerStrip for stripped images). */
   getTileHeight(): number {
     return this.runner.tileHeight(this.handle, this.index);
-  }
-
-  getOrigin(): number[] {
-    const o = this.runner.origin(this.handle, this.index);
-    if (!o) throw new Error("The image does not have an affine transformation.");
-    return o;
-  }
-  getResolution(): number[] {
-    const r = this.runner.resolution(this.handle, this.index);
-    if (!r) throw new Error("The image does not have an affine transformation.");
-    return r;
-  }
-  getBoundingBox(): number[] {
-    const b = this.runner.boundingBox(this.handle, this.index);
-    if (!b) throw new Error("The image does not have an affine transformation.");
-    return b;
   }
 
   async readRasters(
